@@ -1,0 +1,69 @@
+# blendpeek scene text: one line per thing. Meters, Z up, angles in degrees.
+# This page is itself a scene. Build one with:
+#   blendpeek build room.txt -o room.blend [-o room.glb] [--render view.png --render-size 640x360 --render-frame 1] [--force]
+
+scene Main: frames 1-120 @24fps, 1920x1080, EEVEE 64 samples, camera Cam   # or Cycles; also exposure 0.5; all optional
+world: color #223344, strength 0.5                                         # or image "sky.hdr"
+material Wood: color #8a5a2b, roughness 0.6         # also metallic, alpha, ior, transmission, coat, image "x.png",
+material Glow: emission #ffcc88 5                   # or any Principled BSDF input. It glows but lights little: put a light
+                                                    #   in it too. Objects with only glowing materials cast no shadow
+material Leaf: color #2f6b3a
+
+Furniture/                                          # a collection; its contents are indented
+  # Name: kind words, at (x, y, z), rot (x, y, z) or rot 30 (about Z), scale n, size WxDxH | section | section
+  Table: cube size 2x1x0.1, at (0, 0, 0.75) | mats Wood | mods Bevel(width 0.02, segments 3)
+    # Indented under an object = its child; `at` is then relative to the parent's origin.
+    Leg: cube size 0.1x0.1x0.7, at (±0.9, ±0.4, -0.4) | mats Wood
+  Vase: lathe [(0,0), (0.1,0), (0.15,0.2), (0.06,0.3)], at (0.5, 0), on Table, smooth | mats #3366aa
+Cam: camera 35mm, at (5, -6, 3), aim Table          # aim at a name or a point (x, y, z); lights can aim too
+Sun: light sun strength 3, rot (40, 10, 0)          # or light point 100W, spot 500W cone 45, area 200W size 2x1; color #fff
+
+# Kinds: cube plane grid circle sphere icosphere cylinder cone torus monkey empty camera light, and
+#   text "Hi" size 0.5 extrude 0.05      size is the letter height; it lies flat, rot (90, 0, 0) stands it up
+#   prism [(x,y), ...] height h axis z   outline pushed half of h each way along the axis; axis y takes (x,z), axis x takes (y,z)
+#   lathe [(radius,z), ...]              profile turned around Z
+#   tube [(x,y,z), ...] radius r         pipe along points; smooth makes it curved, closed joins the ends
+#   mesh verts [(x,y,z), ...] faces [(0,1,2), ...]
+#   copy Name                            same mesh, materials and modifiers (not children); | mats Other recolors it
+#   empty instancing Collection          a whole collection; mark that one `Kit/ [exclude]` to hide the original
+# size is the bounding box (default 2x2x2); cylinder and cone also take WIDTHxHEIGHT. The origin is the center,
+#   except prism, lathe, tube and mesh, which keep the coordinates you give.
+# More words: sides 8, top 0.5 (top radius of a cylinder or cone, 0 to 1), hole 0.6 (torus), smooth, smooth 30 (by angle)
+# on Name, on 0: rests the object on that surface (terrain too) or height; z in `at` is then extra height.
+
+# Copies
+Post: cube size 0.1x0.1x1, at (±3, ±2, 0.5)                            # ± = one per side, here 4; 5±1 is 4 and 6
+Wing: cube size 1x0.4x0.1, at (±4, 0, 1), rot (0, ±20, 0)              # in rot or scale ± follows that side, ∓ the opposite
+Log: cylinder size 0.1x1, at (2, 2, 0.1), rot (90, 0, ±45)             # with ± only in rot: two crossed ones
+Step x10: cube size 1x0.3x0.2, at (6, 0, 0.1), step (0, 0.3, 0.2)      # a row from `at`; x5x3 with step (2, 3, 0) is a grid
+Chair x6: cube size 0.4, at (0, 0, 0.2), ring 1.5                      # a circle around `at`, each turned outward (its +X)
+Ground: grid 50x50 size 40 | mods GeometryNodes(Hills, Height=2)
+Tree x40: cylinder size 0.3x1.2, scatter 30x30 gap 3 clear 5, scale 0.8..1.3, rot 0..360, on Ground | mats #4a2f1b   # none within 5 of the middle
+  Low: cone size 2.4x1.8 sides 8, at (0, 0, 1.2) | mats Leaf     # children are copied with it; a few parts look better than one cone
+  Mid: cone size 1.9x1.6 sides 8, at (0, 0, 2.1) | mats Leaf
+  Top: cone size 1.3x1.4 sides 8, at (0, 0, 3) | mats Leaf
+# a..b = random per copy. The same text gives the same scene; add seed 7 for another arrangement.
+
+# Sections after |
+Hole: cube size 1x1x2, at (0, 8, 1)
+Wall: cube size 6x0.2x3, at (0, 8, 1.5) | mods Boolean(difference, -> Hole) | mats #ddd   # the cutter is hidden for you
+Eye: sphere size 0.3, at (0, 0, 3) | constraints Track To(-> Cam) | props hp=100, tag="x" | hidden, hide_render
+Fan: cube size 1x0.1x0.1, at (0, 0, 4) | keys rot 1:0 120:360 linear loop, at 1:(0,0,4) 60:(0,0,5) 120:(0,0,4)
+Rail: tube [(0,0,0), (2,0,0)] radius 0.03, at (8, 0, 0) | parent Fan | set display_type=WIRE, show_name=true
+Beam: cube size 1 at (9, 0, 1) | mods Array(count 4, offset (1.2, 0, 0)), Mirror(axis X), Subdivision(levels 2), Solidify(thickness 0.1)
+# Any other modifier, constraint or `set` property (of the object or its data) works by its Blender name and Python setting names.
+
+# Nodes: the same text `blendpeek nodes` prints. Types without their prefix (ShaderNode, GeometryNode, FunctionNode).
+# Input=value or Input<-Node.Output. A node's options go in brackets: VectorMath(LENGTH), Mix(RGBA MULTIPLY), MapRange(SMOOTHSTEP).
+# Socket angles are radians, or write 45deg. The last node feeds the output.
+material Rust:
+  Noise: TexNoise | Scale=8
+  Tint: Mix(RGBA) | Factor<-Noise.Factor, A=#331100, B=#aa5522
+  Wear: ValToRGB(stops 0.4:#555 0.6:#fff) | Fac<-Noise.Factor      # a color ramp
+  Skin: BsdfPrincipled | Base Color<-Tint.Result, Roughness<-Wear.Color
+nodegroup Hills (geometry): in [Geometry, Height=1.5] out [Geometry]
+  Noise: TexNoise | Scale=0.15
+  Lift: Math(MULTIPLY) | Value[0]<-Noise.Factor, Value[1]<-Group Input.Height
+  Up: CombineXYZ | Z<-Lift.Value
+  Move: SetPosition | Geometry<-Group Input.Geometry, Offset<-Up.Vector
+# Names that contain : , | ( ) or " need quotes.

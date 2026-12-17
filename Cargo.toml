@@ -1,0 +1,18 @@
+[package]
+name = "norepeat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Keeps Claude Code from paying twice for text it already has: repeated tool output becomes a one-line pointer"
+license = "MIT"
+keywords = ["claude", "claude-code", "tokens", "llm", "hooks"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

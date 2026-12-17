@@ -1,0 +1,21 @@
+scene Breakfast: 960x540, EEVEE 64 samples
+world: color #8899aa, strength 0.6
+materials:
+  Wood: color #8a5a2b, roughness 0.5
+  Glow: emission #ffcc88 8
+  Moss:
+    Noise: TexNoise | Scale=6
+    Ramp: Mix(RGBA) | Factor<-Noise.Factor, A=#2f3d1e, B=#7a8a45
+    Skin: BsdfPrincipled | Base Color<-Ramp.Result, Roughness=0.9
+
+Furniture/
+  Table: cube size 2x1x0.08, at (0, 0, 0.72) | mats Wood | mods Bevel(width 0.02, segments 3)
+    Leg: cylinder size 0.08x0.68, at (±0.9, ±0.4, -0.38) | mats Wood
+  Stool x6: cylinder size 0.4x0.06, at (0, 0, 0.45), ring 1.5 | mats Wood
+    Foot: cylinder size 0.04x0.46, at (±0.12, ±0.12, -0.22), rot (±8, ∓8, 0) | mats Wood
+  Vase: lathe [(0,0), (0.08,0), (0.13,0.14), (0.04,0.26), (0.06,0.3)], at (0.5, 0.1), on Table, smooth | mats #3366aa
+  Candle x3: cylinder size 0.05x0.15, at (-0.6, 0, 0), step (0.15, 0, 0), on Table | mats Glow
+Floor: plane size 14
+Pebble x60: icosphere, scale 0.04..0.12, scatter 8x8 gap 0.4, rot (0..360, 0..360, 0), on Floor | mats Moss
+Cam: camera 40mm, at (3.5, -4.5, 3), aim (0, 0, 0.5)
+Sun: light sun strength 3 color #ffe8cc, rot (35, 25, 0)

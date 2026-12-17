@@ -1,0 +1,86 @@
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use norepeat::{hook, scan::Report};
+
+const HELP: &str = "\
+norepeat: keeps Claude Code from paying twice for text it already has
+
+  norepeat scan [DIR] [--top N]   what cost the most in past chats, and what would have been saved
+                                  (DIR: a folder of session logs; default: ~/.claude/projects)
+  norepeat saved                  what the plugin has saved since it was installed
+  norepeat hook                   run by Claude Code, with the event as JSON on standard input
+
+Set NOREPEAT_OFF=1 to switch the hook off.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("hook") => run_hook(),
+        Some("scan") => return scan(&args[1..]),
+        Some("saved") => {
+            let all = hook::data_dirs();
+            let (n, chars) = all
+                .iter()
+                .map(|d| hook::saved(d))
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            println!(
+                "{n} repeated results cut, about {} tokens (characters / 4)",
+                chars / 4
+            );
+            println!("Each would also have been read again on every later turn.");
+        }
+        Some("-V" | "--version") => println!("norepeat {}", env!("CARGO_PKG_VERSION")),
+        None | Some("-h" | "--help") => println!("{HELP}"),
+        Some(a) => {
+            eprintln!("norepeat: unknown command '{a}'\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Never fails and never complains: the worst case is that nothing gets shorter.
+fn run_hook() {
+    if std::env::var_os("NOREPEAT_OFF").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let out = std::panic::catch_unwind(|| {
+        let mut s = Vec::new();
+        std::io::stdin().read_to_end(&mut s).ok()?;
+        hook::run(&mut serde_json::from_slice(&s).ok()?, &hook::data_dir()?)
+    });
+    if let Ok(Some(v)) = out {
+        println!("{v}");
+    }
+}
+
+fn scan(args: &[String]) -> ExitCode {
+    let (mut dir, mut top) = (None, 8);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--top" {
+            let Some(n) = it.next().and_then(|n| n.parse().ok()) else {
+                eprintln!("norepeat: --top needs a number");
+                return ExitCode::from(2);
+            };
+            top = n;
+        } else {
+            dir = Some(PathBuf::from(a));
+        }
+    }
+    let dir = dir.or_else(|| Some(hook::claude_dir()?.join("projects")));
+    let Some(dir) = dir.filter(|d| d.is_dir()) else {
+        eprintln!("norepeat: no folder of session logs there");
+        return ExitCode::from(2);
+    };
+    let r = Report::of(&dir);
+    if r.logs == 0 {
+        eprintln!("norepeat: no session logs in {}", dir.display());
+        return ExitCode::from(1);
+    }
+    print!("{}", r.text(top));
+    ExitCode::SUCCESS
+}

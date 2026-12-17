@@ -1,0 +1,161 @@
+//! Runs Blender in the background to turn a build plan into files.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+use crate::scene::Problem;
+
+const RUNTIME: &str = include_str!("build_runtime.py");
+/// The whole scene language on one page, for agents to read once.
+pub const SYNTAX: &str = include_str!("syntax.txt");
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// What to make from a plan.
+pub struct Job<'a> {
+    pub plan: &'a Value,
+    /// Folder that image and font paths in the text are relative to.
+    pub base: &'a Path,
+    /// `.blend`, `.glb` or `.gltf` files to write.
+    pub outputs: &'a [PathBuf],
+    pub render: Option<&'a Path>,
+    pub render_size: Option<[u32; 2]>,
+    pub render_frame: Option<i32>,
+    pub render_camera: Option<&'a str>,
+    pub compress: bool,
+}
+
+/// `/a/b.txt` even if the file doesn't exist yet. Blender gets full paths
+/// because it resolves relative ones in its own way.
+pub fn absolute(p: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(p)
+}
+
+/// Finds Blender: `--blender`, then `$BLENDER`, then `PATH`, then the usual install folders.
+pub fn find_blender(given: Option<&Path>) -> Res<PathBuf> {
+    if let Some(p) = given.map(Path::to_path_buf).or_else(|| std::env::var_os("BLENDER").map(PathBuf::from)) {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("no Blender program at {}", p.display()).into());
+    }
+    let exe = if cfg!(windows) { "blender.exe" } else { "blender" };
+    let on_path =
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()));
+    if let Some(p) = on_path {
+        return Ok(p);
+    }
+    usual_places().into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        "can't find Blender, which 'build' needs; pass --blender PATH or set the BLENDER environment variable \
+         (reading files works without it)"
+            .into()
+    })
+}
+
+fn usual_places() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return vec!["/Applications/Blender.app/Contents/MacOS/Blender".into()];
+    }
+    if !cfg!(windows) {
+        return vec!["/snap/bin/blender".into(), "/usr/local/bin/blender".into()];
+    }
+    // `Blender Foundation\Blender 5.3\blender.exe`; the newest version first.
+    let mut found: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    for root in ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os) {
+        let dirs = std::fs::read_dir(Path::new(&root).join("Blender Foundation"));
+        for d in dirs.into_iter().flatten().flatten() {
+            let name = d.file_name().to_string_lossy().into_owned();
+            let version = name.trim_start_matches("Blender ").split('.').map(|n| n.parse().unwrap_or(0)).collect();
+            found.push((version, d.path().join("blender.exe")));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A folder for the script and its input that is removed afterwards.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<TempDir> {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!("blendpeek-{}-{t}", std::process::id()));
+        std::fs::create_dir(&p)?;
+        Ok(TempDir(p))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds the files. Problems only Blender can find (an unknown modifier
+/// setting, a missing image) come back with their lines, and then no file is written.
+pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<(), Vec<Problem>>> {
+    let dir = TempDir::new()?;
+    let (script, input, output) = (dir.0.join("build.py"), dir.0.join("job.json"), dir.0.join("result.json"));
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let data = json!({
+        "plan": job.plan,
+        "base": text(job.base),
+        "outputs": job.outputs.iter().map(|p| text(p)).collect::<Vec<_>>(),
+        "render": job.render.map(text),
+        "render_size": job.render_size,
+        "render_frame": job.render_frame,
+        "render_camera": job.render_camera,
+        "compress": job.compress,
+    });
+    std::fs::write(&input, serde_json::to_vec(&data)?)?;
+    let tail = "\n\nif __name__ == \"__main__\":\n    import sys\n    import traceback\n\n    \
+         source, target = sys.argv[-2:]\n    \
+         try:\n        with open(source, encoding=\"utf-8\") as f:\n            result = run(json.load(f))\n    \
+         except Exception:\n        result = {\"crash\": traceback.format_exc()}\n    \
+         with open(target, \"w\", encoding=\"utf-8\") as f:\n        json.dump(result, f)\n";
+    std::fs::write(&script, format!("{RUNTIME}{tail}"))?;
+    let out = Command::new(blender)
+        .args(["--background", "--factory-startup", "--python"])
+        .arg(&script)
+        .arg("--")
+        .args([&input, &output])
+        .output()
+        .map_err(|e| format!("can't run {}: {e}", blender.display()))?;
+    let result: Value = match std::fs::read(&output) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => {
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let tail: Vec<&str> = log.lines().rev().take(8).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!("Blender stopped without a result ({}):\n{}", out.status, tail.join("\n")).into());
+        }
+    };
+    if let Some(trace) = result["crash"].as_str() {
+        return Err(format!("the build failed inside Blender:\n{}", trace.trim_end()).into());
+    }
+    let mut problems: Vec<Problem> = result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| Problem {
+            line: e["line"].as_u64().unwrap_or(0) as usize,
+            msg: e["msg"].as_str().unwrap_or("unknown problem").to_string(),
+        })
+        .collect();
+    problems.sort_by_key(|p| p.line);
+    problems.dedup();
+    Ok(if problems.is_empty() { Ok(()) } else { Err(problems) })
+}
+
+/// A Python script that builds the plan in an open Blender, for example through
+/// an MCP server: `exec(open("scene.py").read())`.
+pub fn script(plan: &Value, base: &Path) -> Res<String> {
+    let lit = |s: &str| serde_json::to_string(s);
+    Ok(format!(
+        "{RUNTIME}\n\nrun_in_open_blender(json.loads({}), {})\n",
+        lit(&serde_json::to_string(plan)?)?,
+        lit(&base.to_string_lossy())?
+    ))
+}

@@ -1,0 +1,24 @@
+[package]
+name = "blendpeek"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Read Blender .blend files as compact, token-cheap text, and build them from the same kind of text. For AI coding agents and people"
+license = "MIT"
+readme = "README.md"
+keywords = ["blender", "blend", "gamedev", "llm", "cli"]
+categories = ["command-line-utilities", "game-development", "parser-implementations"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+ruzstd = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
