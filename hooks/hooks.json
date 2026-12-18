@@ -1,5 +1,5 @@
 {
-  "description": "Replaces tool output that is already in the conversation with a pointer to it",
+  "description": "Replaces tool output that is already in the conversation with a pointer to it, and makes large command output smaller",
   "hooks": {
     "PostToolUse": [
       {

@@ -1,7 +1,7 @@
 {
   "name": "norepeat",
-  "version": "0.3.0",
-  "description": "Saves tokens by itself: output the model already has in the chat becomes a one-line pointer. Includes a report of where your tokens went, and blendpeek for Blender.",
+  "version": "0.4.0",
+  "description": "Saves tokens by itself: output the model already has in the chat becomes a one-line pointer, and large command output is made smaller. Includes a report of where your tokens went, and blendpeek for Blender.",
   "author": { "name": "zhoskicoder" },
   "homepage": "https://github.com/zhoskicoder/norepeat",
   "repository": "https://github.com/zhoskicoder/norepeat",

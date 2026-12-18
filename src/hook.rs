@@ -10,12 +10,17 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 use crate::engine::Seen;
+use crate::shrink::{Limits, Shrink};
 
 /// Longer results are cut or moved to a file by Claude Code, so Claude doesn't see all of them.
 const SHELL_MAX: usize = 30_000;
 const OTHER_MAX: usize = 40_000;
 /// Files of conversations that were quiet for this long are deleted.
 const KEEP: Duration = Duration::from_secs(3 * 24 * 3600);
+/// The person is told once each time the chat has grown by this many tokens.
+const LONG_STEP: u64 = 200_000;
+/// How much of the end of a session log is read to find the chat's size.
+const LOG_TAIL: u64 = 4 << 20;
 
 const BLENDER_TIP: &str = "From the norepeat plugin, for Blender work: use the `blendpeek` command (Bash tool) instead of \
     writing Python, it takes about a third of the text. To build or render a scene: run `blendpeek syntax` once, create \
@@ -34,8 +39,8 @@ pub enum Host {
 /// Codex has no field for a changed result. A hook can only have its own message shown to the
 /// model in place of the result, so the shortened text goes there, under one of these lines.
 const CODEX_SHELL_NOTE: &str =
-    "[norepeat: this is the command's real output. Parts you already have were replaced by \
-    pointers. The exit code and timing are not shown.]";
+    "[norepeat: this is the command's real output. Parts were left out or replaced by pointers, \
+    as marked. The exit code and timing are not shown.]";
 const CODEX_TOOL_NOTE: &str =
     "[norepeat: this is the tool's real result. Parts you already have were replaced by pointers.]";
 
@@ -67,16 +72,85 @@ pub fn label(tool: &str, input: &Value) -> String {
     }
 }
 
-/// Shortens what Claude already has in a tool's response, in place.
-/// Returns the sizes before and after if anything changed.
-pub fn shorten(seen: &mut Seen, tool: &str, input: &Value, response: &mut Value) -> Option<(usize, usize)> {
+/// What a result lost, in characters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    pub before: usize,
+    pub after: usize,
+    /// The part of the difference that came from making large output smaller; the rest was
+    /// text the model already had.
+    pub shrunk: usize,
+}
+
+impl Cut {
+    pub fn saved(&self) -> usize {
+        self.before - self.after
+    }
+
+    fn and(self, o: Cut) -> Cut {
+        Cut {
+            before: self.before + o.before,
+            after: self.after + o.after,
+            shrunk: self.shrunk + o.shrunk,
+        }
+    }
+}
+
+/// The limits for large output: the defaults, or what `NOREPEAT_SHRINK` says
+/// (`off`, or changes like `lines=300,head=80`).
+pub fn limits() -> Option<Limits> {
+    let mut l = Limits::default();
+    let Ok(v) = std::env::var("NOREPEAT_SHRINK") else {
+        return Some(l);
+    };
+    if matches!(v.trim(), "0" | "off") {
+        return None;
+    }
+    for (k, n) in v.split(',').filter_map(|p| p.split_once('=')) {
+        let Ok(n) = n.trim().parse::<usize>() else {
+            continue;
+        };
+        match k.trim() {
+            "lines" => l.lines = n,
+            "chars" => l.chars = n,
+            "head" => l.head = n,
+            "tail" => l.tail = n,
+            "trouble" => l.trouble = n,
+            "wide" => l.wide = n.max(60),
+            "reads" => l.keep_reads = n == 0,
+            _ => {}
+        }
+    }
+    Some(l)
+}
+
+/// Shortens a tool's response in place: large command output is made smaller, and what the
+/// model already has becomes a pointer. Returns the sizes if anything changed.
+pub fn shorten(
+    seen: &mut Seen,
+    tool: &str,
+    input: &Value,
+    response: &mut Value,
+    shrink: Option<&Shrink>,
+) -> Option<Cut> {
     let label = label(tool, input);
-    let mut swap = |v: &mut Value, max: usize| -> Option<(usize, usize)> {
+    let mut swap = |v: &mut Value, max: usize, shrink: Option<&Shrink>| -> Option<Cut> {
         let text = v.as_str().filter(|t| t.len() <= max)?;
-        let short = seen.take(&label, 1, text, false)?;
-        let sizes = (text.len(), short.text.len());
-        *v = short.text.into();
-        Some(sizes)
+        let before = text.len();
+        // Large output is made smaller first. What is shown then is what counts as seen.
+        let small = shrink.and_then(|s| s.apply(input["command"].as_str().unwrap_or(""), text));
+        let shrunk = small.as_ref().map_or(0, |s| before - s.len());
+        let new = match seen.take(&label, 1, small.as_deref().unwrap_or(text), false) {
+            Some(short) => short.text,
+            None => small?,
+        };
+        let cut = Cut {
+            before,
+            after: new.len(),
+            shrunk,
+        };
+        *v = new.into();
+        Some(cut)
     };
     match tool {
         // What Claude writes is in the conversation too.
@@ -93,11 +167,15 @@ pub fn shorten(seen: &mut Seen, tool: &str, input: &Value, response: &mut Value)
             let text = file["content"].as_str()?;
             let first = file["startLine"].as_u64().unwrap_or(1) as usize;
             let short = seen.take(&label, first, text, true)?;
-            let sizes = (text.len(), short.text.len());
+            let cut = Cut {
+                before: text.len(),
+                after: short.text.len(),
+                shrunk: 0,
+            };
             file["numLines"] = short.text.lines().count().into();
             file["startLine"] = short.first.into();
             file["content"] = short.text.into();
-            Some(sizes)
+            Some(cut)
         }
         "Bash" | "PowerShell" => {
             if response["isImage"] == true || response.get("persistedOutputPath").is_some() {
@@ -109,13 +187,14 @@ pub fn shorten(seen: &mut Seen, tool: &str, input: &Value, response: &mut Value)
             swap(
                 response.get_mut("stdout")?,
                 max.unwrap_or(SHELL_MAX).min(SHELL_MAX),
+                shrink,
             )
         }
-        "Grep" => swap(response.get_mut("content")?, OTHER_MAX),
-        "WebFetch" => swap(response.get_mut("result")?, OTHER_MAX),
+        "Grep" => swap(response.get_mut("content")?, OTHER_MAX, None),
+        "WebFetch" => swap(response.get_mut("result")?, OTHER_MAX, None),
         _ if tool.starts_with("mcp__") => {
             if response.is_string() {
-                return swap(response, OTHER_MAX);
+                return swap(response, OTHER_MAX, None);
             }
             let blocks = match response {
                 Value::Array(a) => a,
@@ -133,9 +212,7 @@ pub fn shorten(seen: &mut Seen, tool: &str, input: &Value, response: &mut Value)
                 .iter_mut()
                 .filter(|b| b["type"] == "text")
                 .filter_map(|b| b.get_mut("text"));
-            texts
-                .filter_map(|t| swap(t, OTHER_MAX))
-                .reduce(|a, b| (a.0 + b.0, a.1 + b.1))
+            texts.filter_map(|t| swap(t, OTHER_MAX, None)).reduce(Cut::and)
         }
         _ => None,
     }
@@ -177,13 +254,18 @@ pub fn shorten_codex(
     tool: &str,
     input: &Value,
     response: &Value,
+    shrink: Option<&Shrink>,
 ) -> Option<(usize, String)> {
     let label = label(tool, input);
     match tool {
         // The shell's output arrives as plain text, already cut to what the model gets.
         "Bash" => {
             let text = response.as_str().filter(|t| t.len() <= OTHER_MAX)?;
-            let short = seen.take(&label, 1, text, false)?.text;
+            let small = shrink.and_then(|s| s.apply(input["command"].as_str().unwrap_or(""), text));
+            let short = match seen.take(&label, 1, small.as_deref().unwrap_or(text), false) {
+                Some(short) => short.text,
+                None => small?,
+            };
             let new = format!("{CODEX_SHELL_NOTE}\n{short}");
             Some((text.len().checked_sub(new.len())?, new))
         }
@@ -297,6 +379,34 @@ fn clean_up(dir: &Path) {
             let _ = fs::remove_file(f.path());
         }
     }
+    // Whole outputs that were kept for the model to read from.
+    for f in fs::read_dir(Shrink::store(dir)).into_iter().flatten().flatten() {
+        let age = |m: fs::Metadata| SystemTime::now().duration_since(m.modified().ok()?).ok();
+        if f.metadata().ok().and_then(age).is_some_and(|age| age > KEEP) {
+            let _ = fs::remove_file(f.path());
+        }
+    }
+}
+
+/// Tokens the chat's last turn sent, from the end of its log.
+pub fn chat_size(log: &Path) -> Option<u64> {
+    let mut f = File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    bytes.rsplit(|b| *b == b'\n').find_map(|line| {
+        if !line.windows(7).any(|w| w == b"\"usage\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(line).ok()?;
+        // A helper agent's turns are its own conversation.
+        let main = v["isSidechain"] != true && v["agentId"].as_str().is_none_or(str::is_empty);
+        let u = &v["message"]["usage"];
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let size = n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens");
+        (main && v["message"]["role"] == "assistant" && size > 0).then_some(size)
+    })
 }
 
 /// Loads what the conversation has seen, lets `f` use it, and saves it again.
@@ -345,12 +455,37 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
     let path = state_file(dir, event)?;
     let name = event["hook_event_name"].as_str()?.to_string();
     if name == "UserPromptSubmit" {
-        let prompt = event["prompt"].as_str()?.to_lowercase();
+        let prompt = event["prompt"].as_str().unwrap_or("").to_lowercase();
         let blender = prompt.contains("blender") || prompt.contains(".blend");
-        let tip = blender && with_state(dir, &path, |seen| seen.once("blender tip"))?;
-        return tip.then(
-            || json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": blender_tip() } }),
-        );
+        // Every message sends the whole chat again, so a long chat makes each one dear. The
+        // person hears it once per step; the model is not told and it costs no tokens.
+        let quiet = std::env::var_os("NOREPEAT_QUIET").is_some_and(|v| !v.is_empty() && v != "0");
+        let size = event["transcript_path"]
+            .as_str()
+            .filter(|_| host == Host::Claude && !quiet)
+            .and_then(|p| chat_size(Path::new(p)))
+            .unwrap_or(0);
+        let step = size / LONG_STEP;
+        if !blender && step == 0 {
+            return None;
+        }
+        let (tip, long) = with_state(dir, &path, |seen| {
+            let tip = blender && seen.once("blender tip");
+            (tip, step > 0 && seen.once(&format!("long chat {step}")))
+        })?;
+        let mut out = json!({});
+        if tip {
+            out["hookSpecificOutput"] = json!({ "hookEventName": name, "additionalContext": blender_tip() });
+        }
+        if long {
+            out["systemMessage"] = format!(
+                "norepeat: this chat is now about {}K tokens long, and every message sends all of it again. \
+                 /compact, or a new chat, makes each message cheaper. (NOREPEAT_QUIET=1 turns this note off.)",
+                size / 1000
+            )
+            .into();
+        }
+        return (tip || long).then_some(out);
     }
     if name != "PostToolUse" {
         // After compacting or clearing, Claude no longer has the old output. A resumed
@@ -367,6 +502,11 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
     let tool = event["tool_name"].as_str()?.to_string();
     let input = event["tool_input"].take();
     let mut response = event["tool_response"].take();
+    let shrink = limits().map(|limits| Shrink {
+        dir: Shrink::store(dir),
+        write: true,
+        limits,
+    });
 
     if host == Host::Codex {
         // A call made from inside Codex's script tool hands its result to the script, and a
@@ -376,7 +516,7 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         let inside = id.starts_with("exec-") && tool != "apply_patch";
         let (tip, short) = with_state(dir, &path, |seen| {
             let tip = blender(&tool, &input) && seen.once("blender tip");
-            let short = (!inside).then(|| shorten_codex(seen, &tool, &input, &response));
+            let short = (!inside).then(|| shorten_codex(seen, &tool, &input, &response, shrink.as_ref()));
             (tip, short.flatten())
         })?;
         let mut out = json!({});
@@ -384,7 +524,7 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
             // Not continuing with the tool's own result is how Codex takes another text for it.
             // The work itself goes on.
             out["continue"] = false.into();
-            out["stopReason"] = format!("norepeat left out {saved} characters the model already has").into();
+            out["stopReason"] = format!("norepeat left out {saved} characters of tool output").into();
             out["reason"] = text.into();
             note_saving(dir, saved);
         }
@@ -397,13 +537,13 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
 
     let (tip, sizes) = with_state(dir, &path, |seen| {
         let tip = blender(&tool, &input) && seen.once("blender tip");
-        (tip, shorten(seen, &tool, &input, &mut response))
+        (tip, shorten(seen, &tool, &input, &mut response, shrink.as_ref()))
     })?;
 
     let mut out = json!({ "hookEventName": "PostToolUse" });
-    if let Some((before, after)) = sizes {
+    if let Some(cut) = sizes {
         out["updatedToolOutput"] = response;
-        note_saving(dir, before - after);
+        note_saving(dir, cut.saved());
     }
     if tip {
         out["additionalContext"] = BLENDER_TIP.into();

@@ -1,5 +1,5 @@
 {
-  "description": "Replaces shell and tool output that is already in the chat with a pointer to it",
+  "description": "Replaces shell and tool output that is already in the chat with a pointer to it, and makes large shell output smaller",
   "hooks": {
     "PostToolUse": [
       {

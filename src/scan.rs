@@ -13,7 +13,8 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use crate::engine::Seen;
-use crate::hook::{label, shorten, Host};
+use crate::hook::{data_dir, label, limits, shorten, Host};
+use crate::shrink::Shrink;
 
 mod codex;
 
@@ -30,8 +31,10 @@ struct Live {
     group: String,
     label: Option<String>,
     tokens: f64,
-    /// Part of it that norepeat would have left out.
+    /// Part of it that norepeat would have left out as a repeat.
     cut: f64,
+    /// Part that making large output smaller would have left out.
+    shrunk: f64,
     /// It came out of Codex's script tool, where a plugin can't change it.
     inside: bool,
     at: u64,
@@ -42,6 +45,7 @@ struct Pending {
     label: Option<String>,
     chars: usize,
     cut: usize,
+    shrunk: usize,
     inside: bool,
     image: bool,
 }
@@ -69,6 +73,8 @@ struct Start {
     parts: BTreeMap<&'static str, usize>,
     connectors: BTreeMap<String, usize>,
     skills: Vec<String>,
+    /// Characters each skill takes in the list.
+    skill_chars: HashMap<String, usize>,
     tokens: f64,
 }
 
@@ -84,9 +90,19 @@ pub struct Report {
     pub output: u64,
     /// Input of turns with more than 200K tokens in the chat.
     long: f64,
+    /// The part of each turn's input beyond 200K, and beyond 400K.
+    over: [f64; 2],
     results: u64,
     cuts: u64,
     cut_tokens: f64,
+    /// Large command output that would have been made smaller.
+    shrinks: u64,
+    shrink_tokens: f64,
+    /// Characters of those outputs, and how many of them would have gone.
+    shrink_chars: (usize, usize),
+    shrink: Option<Shrink>,
+    /// What chats came back with after compacting.
+    restarts: Vec<f64>,
     /// The same for repeats inside Codex's script tool.
     inside: u64,
     inside_tokens: f64,
@@ -226,6 +242,11 @@ impl Start {
             }
             "skill_listing" => {
                 part("list of skills", chars(&a["content"]));
+                for l in a["content"].as_str().unwrap_or("").lines() {
+                    if let Some((name, _)) = l.strip_prefix("- ").and_then(|l| l.split_once(": ")) {
+                        self.skill_chars.insert(name.to_string(), l.len() + 1);
+                    }
+                }
                 self.skills
                     .extend(list("names").iter().filter_map(|n| Some(n.as_str()?.to_string())));
             }
@@ -260,6 +281,7 @@ impl Report {
             } else {
                 self.cut_tokens += l.cut * turns;
             }
+            self.shrink_tokens += l.shrunk * turns;
             if let Some(label) = l.label {
                 let c = self.labels.entry(label).or_default();
                 c.0 += 1;
@@ -282,6 +304,7 @@ impl Report {
                 label: None,
                 tokens,
                 cut: 0.0,
+                shrunk: 0.0,
                 inside: false,
                 at,
             })
@@ -307,6 +330,7 @@ impl Report {
                         label: p.label,
                         tokens,
                         cut,
+                        shrunk: p.shrunk as f64 * each,
                         inside: p.inside,
                         at,
                     });
@@ -314,6 +338,9 @@ impl Report {
             }
         }
         t.pending.clear();
+        if new && t.turns == 0 && t.compacted {
+            self.restarts.push(input);
+        }
         t.turns += 1;
         t.input = input;
         if new {
@@ -322,6 +349,8 @@ impl Report {
             self.input += input;
             if input > 200_000.0 {
                 self.long += input;
+                self.over[0] += input - 200_000.0;
+                self.over[1] += (input - 400_000.0).max(0.0);
             }
         }
     }
@@ -395,6 +424,7 @@ impl Report {
                         label: None,
                         chars: text,
                         cut: 0,
+                        shrunk: 0,
                         inside: false,
                         image: false,
                     });
@@ -434,9 +464,15 @@ impl Report {
                     } else {
                         response(&tool, &line, c)
                     }
-                    .and_then(|mut r| shorten(&mut t.seen, &tool, &input, &mut r))
-                    .map_or(0, |(a, b)| a - b);
+                    .and_then(|mut r| shorten(&mut t.seen, &tool, &input, &mut r, self.shrink.as_ref()));
+                    let shrunk = cut.map_or(0, |c| c.shrunk.min(c.saved()));
+                    let cut = cut.map_or(0, |c| c.saved()) - shrunk;
                     self.cuts += u64::from(cut > 0 && new);
+                    self.shrinks += u64::from(shrunk > 0 && new);
+                    if shrunk > 0 && new {
+                        self.shrink_chars.0 += chars;
+                        self.shrink_chars.1 += shrunk.min(chars);
+                    }
                     let what = if server(&tool).is_some() {
                         "connector tools"
                     } else {
@@ -449,6 +485,7 @@ impl Report {
                         label,
                         chars: chars + 40,
                         cut: cut.min(chars),
+                        shrunk: shrunk.min(chars - cut.min(chars)),
                         inside: false,
                         image,
                     });
@@ -468,8 +505,16 @@ impl Report {
         let mut files = Vec::new();
         logs(dir, &mut files);
         files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        // The report counts what making large output smaller would have saved, without
+        // writing anything.
+        let shrink = limits().zip(data_dir(host)).map(|(limits, data)| Shrink {
+            dir: Shrink::store(&data),
+            write: false,
+            limits,
+        });
         let mut r = Report {
             host,
+            shrink,
             ..Report::default()
         };
         let mut counted = HashSet::new();
@@ -538,13 +583,44 @@ impl Report {
             o += &format!("  {:>4.0}%  {g}\n", pct(**n));
         }
         o += &format!(
-            "  {:.0}% of all input came from turns with more than 200K tokens in the chat\n\
-             \x20 norepeat's automatic part would have saved {:.1}% ({} of {} results)\n",
+            "  {:.0}% of all input came from turns with more than 200K tokens in the chat\n",
             100.0 * self.long / self.input.max(1.0),
+        );
+        if self.over[0] > 0.0 {
+            let share = |n: f64| 100.0 * n / self.input.max(1.0);
+            o += &format!(
+                "  the part of each turn beyond 200K was {:.0}% of all input, and beyond 400K {:.0}%\n",
+                share(self.over[0]),
+                share(self.over[1])
+            );
+            let mut sizes = self.restarts.clone();
+            sizes.sort_by(f64::total_cmp);
+            if let Some(restart) = sizes.get(sizes.len() / 2) {
+                o += &format!(
+                    "  after compacting, chats came back at about {} tokens\n",
+                    big(*restart)
+                );
+            }
+            if self.host == Host::Claude {
+                o += "  (`claude --autocompact <tokens>` makes Claude Code compact at a size you choose)\n";
+            }
+        }
+        o += &format!(
+            "\nwhat norepeat does by itself would have saved {:.1}% of the input\n\
+             \x20 {:>4.1}%  repeated output replaced by a pointer ({} of {} results)\n",
+            pct(self.cut_tokens + self.shrink_tokens),
             pct(self.cut_tokens),
             self.cuts,
             self.results
         );
+        if self.host == Host::Claude {
+            o += &format!(
+                "  {:>4.1}%  large command output made smaller ({} results, {:.0}% of their text left out)\n",
+                pct(self.shrink_tokens),
+                self.shrinks,
+                100.0 * self.shrink_chars.1 as f64 / self.shrink_chars.0.max(1) as f64
+            );
+        }
         if self.inside > 0 {
             o += &format!(
                 "  another {:.1}% was repeated output inside Codex's script tool, which a plugin \
@@ -590,14 +666,35 @@ impl Report {
             for (name, n, calls) in connectors.iter().filter(|c| c.1 >= 100.0).take(top.max(12)) {
                 o += &format!("  {:>6}  {calls:>5}  {name}\n", big(*n));
             }
+            let rare: Vec<f64> = connectors.iter().filter(|c| c.2 < 10).map(|c| c.1).collect();
+            if !rare.is_empty() && self.turns > 0 {
+                let n: f64 = rare.iter().sum();
+                o += &format!(
+                    "  the {} called fewer than 10 times take about {} tokens of every turn, {:.1}% of an average one\n",
+                    rare.len(),
+                    big(n),
+                    100.0 * n * self.turns as f64 / self.input.max(1.0)
+                );
+            }
             let used = |s: &&String| self.skill_uses.contains_key(*s);
             let skills = &self.start.skills;
             if !skills.is_empty() {
-                o += &format!(
-                    "\nskills: {} of {} were ever used in these logs\n",
-                    skills.iter().filter(used).count(),
-                    skills.len()
-                );
+                let n = skills.iter().filter(used).count();
+                o += &format!("\nskills: {n} of {} were ever used in these logs\n", skills.len());
+                let idle: usize = skills
+                    .iter()
+                    .filter(|s| !used(s))
+                    .filter_map(|s| start.skill_chars.get(s))
+                    .sum();
+                if idle > 0 {
+                    let idle = idle as f64 / per_token;
+                    o += &format!(
+                        "  the other {} take about {} tokens of every turn, {:.1}% of an average one\n",
+                        skills.len() - n,
+                        big(idle),
+                        100.0 * idle * self.turns as f64 / self.input.max(1.0)
+                    );
+                }
             }
         }
 

@@ -296,7 +296,7 @@ fn savings_are_found_where_the_hook_put_them() {
         .output()
         .unwrap();
     let o = String::from_utf8(out.stdout).unwrap();
-    assert!(o.starts_with("1 repeated results cut, about 6"), "{o}");
+    assert!(o.starts_with("1 results made shorter, about 6"), "{o}");
 }
 
 /// The plugin's files for Codex, and the command in them run through the shells Codex uses.
@@ -578,4 +578,41 @@ fn scan_reads_older_codex_logs() {
         "{o}"
     );
     assert!(o.contains("2x output of `cat a`"), "{o}");
+}
+
+#[test]
+fn large_output_of_a_direct_shell_call_is_made_smaller() {
+    let c = Chat::new("shrink");
+    let log: String = (1..=300)
+        .map(|i| format!("   Compiling crate-{i} v0.{i}.0 (registry+https://example.test/index)\n"))
+        .collect();
+    let out = c.shell("cargo build", &log).unwrap();
+    check_shape(&out);
+    let shown = out["reason"].as_str().unwrap();
+    assert!(
+        shown.starts_with("[norepeat: this is the command's real output."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("crate-1 ") && shown.contains("crate-300 "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("lines left out]") && shown.len() < log.len() / 4,
+        "{shown}"
+    );
+    let file = fs::read_dir(c.dir.join("full"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(shown.contains(&file.display().to_string()), "{shown}");
+    // A call from inside the script tool can't be changed, so nothing is written for it.
+    let inside = c.event(
+        json!({ "hook_event_name": "PostToolUse", "turn_id": "t", "model": "gpt", "tool_use_id": "exec-1",
+        "tool_name": "Bash", "tool_input": { "command": "cargo test" }, "tool_response": log.replace("crate", "case") }),
+    );
+    assert_eq!(inside, None);
+    assert_eq!(fs::read_dir(c.dir.join("full")).unwrap().count(), 1);
 }

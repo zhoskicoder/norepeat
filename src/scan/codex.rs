@@ -262,6 +262,7 @@ impl Report {
                 label: None,
                 chars,
                 cut: 0,
+                shrunk: 0,
                 inside: false,
                 image,
             };
@@ -409,10 +410,10 @@ impl Report {
                         let short = if call.script || call.tool == "Bash" {
                             let input =
                                 json!({ "command": name.trim_start_matches("output of ").trim_matches('`') });
-                            shorten_codex(&mut t.seen, "Bash", &input, &Value::String(text))
+                            shorten_codex(&mut t.seen, "Bash", &input, &Value::String(text), None)
                         } else if call.tool.starts_with("mcp__") && !image {
                             let response = json!({ "content": [{ "type": "text", "text": text }] });
-                            shorten_codex(&mut t.seen, &call.tool, &call.input, &response)
+                            shorten_codex(&mut t.seen, &call.tool, &call.input, &response, None)
                         } else {
                             None
                         };
@@ -428,6 +429,7 @@ impl Report {
                         label: Some(name),
                         chars: chars + 40,
                         cut: cut.min(chars),
+                        shrunk: 0,
                         inside: call.script,
                         image,
                     });

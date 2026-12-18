@@ -6,7 +6,7 @@ use norepeat::hook::{self, Host};
 use norepeat::scan::Report;
 
 const HELP: &str = "\
-norepeat: keeps Claude Code and Codex from paying twice for text they already have
+norepeat: keeps Claude Code and Codex from paying for tool output they don't need
 
   norepeat scan [DIR] [--top N]   what cost the most in past Claude Code chats, and what would
                                   have been saved (DIR: a folder of session logs; default:
@@ -16,7 +16,12 @@ norepeat: keeps Claude Code and Codex from paying twice for text they already ha
   norepeat hook                   run by Claude Code, with the event as JSON on standard input
   norepeat hook --codex           the same, run by Codex
 
-Set NOREPEAT_OFF=1 to switch the hook off.";
+Environment variables:
+  NOREPEAT_OFF=1                  switch the hook off
+  NOREPEAT_SHRINK=off             leave large command output whole. Or change the limits, for
+                                  example lines=200,chars=15000,head=60,tail=60,trouble=40
+                                  (`scan` uses the same limits, to try them on past chats)
+  NOREPEAT_QUIET=1                no note when a chat grows by another 200K tokens";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +42,7 @@ fn main() -> ExitCode {
                 .map(|d| hook::saved(d))
                 .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             println!(
-                "{n} repeated results cut, about {} tokens (characters / 4)",
+                "{n} results made shorter, about {} tokens (characters / 4)",
                 chars / 4
             );
             println!("Each would also have been read again on every later turn.");
