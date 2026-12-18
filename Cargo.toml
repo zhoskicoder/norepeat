@@ -1,11 +1,11 @@
 [package]
 name = "norepeat"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Keeps Claude Code from paying twice for text it already has: repeated tool output becomes a one-line pointer"
+description = "Keeps Claude Code and Codex from paying twice for text they already have: repeated tool output becomes a one-line pointer"
 license = "MIT"
-keywords = ["claude", "claude-code", "tokens", "llm", "hooks"]
+keywords = ["claude", "codex", "tokens", "llm", "hooks"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

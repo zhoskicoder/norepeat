@@ -2,22 +2,31 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use norepeat::{hook, scan::Report};
+use norepeat::hook::{self, Host};
+use norepeat::scan::Report;
 
 const HELP: &str = "\
-norepeat: keeps Claude Code from paying twice for text it already has
+norepeat: keeps Claude Code and Codex from paying twice for text they already have
 
   norepeat scan [DIR] [--top N]   what cost the most in past chats, and what would have been saved
                                   (DIR: a folder of session logs; default: ~/.claude/projects)
   norepeat saved                  what the plugin has saved since it was installed
   norepeat hook                   run by Claude Code, with the event as JSON on standard input
+  norepeat hook --codex           the same, run by Codex
 
 Set NOREPEAT_OFF=1 to switch the hook off.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("hook") => run_hook(),
+        Some("hook") => match args.get(1).map(String::as_str) {
+            None => run_hook(Host::Claude),
+            Some("--codex") => run_hook(Host::Codex),
+            Some(a) => {
+                eprintln!("norepeat: unknown option '{a}' for hook");
+                return ExitCode::from(2);
+            }
+        },
         Some("scan") => return scan(&args[1..]),
         Some("saved") => {
             let all = hook::data_dirs();
@@ -42,15 +51,19 @@ fn main() -> ExitCode {
 }
 
 /// Never fails and never complains: the worst case is that nothing gets shorter.
-fn run_hook() {
+fn run_hook(host: Host) {
     if std::env::var_os("NOREPEAT_OFF").is_some_and(|v| !v.is_empty() && v != "0") {
         return;
     }
     std::panic::set_hook(Box::new(|_| {}));
-    let out = std::panic::catch_unwind(|| {
+    let out = std::panic::catch_unwind(move || {
         let mut s = Vec::new();
         std::io::stdin().read_to_end(&mut s).ok()?;
-        hook::run(&mut serde_json::from_slice(&s).ok()?, &hook::data_dir()?)
+        hook::run(
+            &mut serde_json::from_slice(&s).ok()?,
+            &hook::data_dir(host)?,
+            host,
+        )
     });
     if let Ok(Some(v)) = out {
         println!("{v}");

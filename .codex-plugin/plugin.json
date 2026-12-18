@@ -1,0 +1,22 @@
+{
+  "name": "norepeat",
+  "version": "0.2.0",
+  "description": "Saves tokens by itself: output the model already has in the chat becomes a one-line pointer. Includes blendpeek for Blender.",
+  "author": { "name": "zhoskicoder" },
+  "homepage": "https://github.com/zhoskicoder/norepeat",
+  "repository": "https://github.com/zhoskicoder/norepeat",
+  "license": "MIT",
+  "keywords": ["tokens", "context", "hooks", "blender"],
+  "skills": "./codex/skills/",
+  "hooks": "./codex/hooks.json",
+  "interface": {
+    "displayName": "norepeat",
+    "shortDescription": "Stop paying twice for output the model already has",
+    "longDescription": "Replaces shell and tool output that is already in the chat with a one-line pointer to it, and builds Blender scenes from short text instead of Python with the included blendpeek program.",
+    "developerName": "zhoskicoder",
+    "category": "Coding",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/zhoskicoder/norepeat",
+    "defaultPrompt": ["Use $blender to build a small Blender scene of a campsite and render it"]
+  }
+}

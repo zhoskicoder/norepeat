@@ -1,6 +1,6 @@
 {
   "name": "norepeat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Saves tokens by itself: output Claude already has in the chat becomes a one-line pointer. Includes blendpeek for Blender.",
   "license": "MIT",
   "keywords": ["tokens", "context", "hooks", "blender"]

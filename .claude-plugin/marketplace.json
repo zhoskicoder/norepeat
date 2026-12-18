@@ -1,7 +1,7 @@
 {
   "name": "norepeat",
   "owner": { "name": "zhoskicoder" },
-  "description": "Saves tokens in Claude Code: no repeated output, a waste report, and short text for Blender",
+  "description": "Saves tokens in Claude Code and Codex: no repeated output, a waste report, and short text for Blender",
   "plugins": [
     {
       "name": "norepeat",

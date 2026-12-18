@@ -1,12 +1,14 @@
 # norepeat
 
-A Claude Code plugin that saves tokens by itself, and a report that shows where your tokens really go. Written in Rust. It runs on your computer and sends nothing anywhere.
+A plugin for Claude Code and Codex that saves tokens by itself, and a report that shows where your tokens really go. Written in Rust. It runs on your computer and sends nothing anywhere.
 
 It does three things:
 
 1. **Stops repeats.** When a tool returns something Claude already has in the chat, Claude gets one line that points to it instead. If a file changed, Claude gets only the changed part.
 2. **Finds waste.** `/norepeat:waste` reads your past Claude Code chats and shows what took the most tokens, including connectors and skills that sit in every chat and are never used.
 3. **Makes Blender work shorter.** When you mention Blender, Claude is told to use [blendpeek](blendpeek/README.md), which is included: it builds scenes from short text instead of Python, and prints summaries of `.blend` files.
+
+In Codex it does the first and the third. See [Codex](#codex) for what is different there.
 
 ## What it looks like
 
@@ -30,7 +32,7 @@ Text that is read again is billed at a lower rate than new text, so a share of t
 
 ## Install
 
-Run these in Claude Code:
+For Codex, see [Codex](#codex). Run these in Claude Code:
 
 ```text
 /plugin marketplace add zhoskicoder/norepeat
@@ -64,6 +66,29 @@ Stopping repeats and the Blender hint need nothing from you. For the rest:
 
 Uninstall with `/plugin uninstall norepeat@norepeat`.
 
+## Codex
+
+Add the plugin from a terminal, then start a new chat:
+
+```sh
+codex plugin marketplace add zhoskicoder/norepeat
+codex plugin add norepeat@norepeat
+```
+
+Codex doesn't run a plugin's hooks until you have looked at them. Approve the five norepeat hooks once: type `/hooks` in the terminal version, or open **Settings > Hooks** in the desktop app. Codex asks again after each update of the plugin. On macOS and Linux, build the two programs first, as described under [Install](#install).
+
+What is different in Codex:
+
+- **What is covered.** Shell commands and connector (MCP) tools that return plain text. What Codex wrote with `apply_patch` counts as seen.
+- **How a result is shortened.** Codex doesn't let a hook change a result, only put its own message in the result's place. norepeat uses that, so Codex's list of hooks shows it as having stopped the result. The work goes on as usual.
+- **No exit code.** A shortened shell result doesn't show the command's exit code or timing. A result with nothing to leave out is untouched and shows both.
+- **Blender.** The skill is `$blender`. Codex doesn't put the plugin's programs on the path, so the hint gives Codex the full path of `blendpeek`.
+- **No report.** `norepeat scan` and the waste skill read Claude Code's chats only.
+
+To run `norepeat saved` yourself, use the copy in the plugin's `bin` folder under `~/.codex/plugins/cache/norepeat`. Remove the plugin with `codex plugin remove norepeat@norepeat`.
+
+This was checked with Codex 0.178 on Windows: it installs the plugin, lists the skill and finds the five hooks, and the hook command runs through both PowerShell and cmd. The answers the program gives follow Codex's published format and source. It has not been tried in a live Codex chat yet.
+
 ## How it stays safe
 
 - **Only exact matches.** A run of lines is left out only if every line of it is the same, in the same order, as in something Claude was shown in full. A changed line is always shown.
@@ -76,6 +101,8 @@ Uninstall with `/plugin uninstall norepeat@norepeat`.
 ## How it works
 
 Claude Code runs `norepeat hook` after each tool call (a `PostToolUse` hook) and passes the result as JSON. If the plugin finds a repeat, it returns the shorter text as `updatedToolOutput`. Older versions of Claude Code ignore that for some tools; this was tested with 2.1.332 on Windows. Covered are Read, Bash, PowerShell, Grep, WebFetch and connector (MCP) tools, and what Claude wrote with Write and Edit counts as seen.
+
+Codex runs `norepeat hook --codex` the same way. It has no field for a changed result, so the shorter text is returned as the hook's message with `continue: false`, which Codex shows the model in place of the result.
 
 ## Limitations
 

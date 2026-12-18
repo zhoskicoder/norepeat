@@ -1,6 +1,6 @@
-//! The live side: Claude Code runs `norepeat hook` around its tool calls and
-//! passes JSON on standard input. Anything unexpected means no output, and then
-//! Claude Code carries on as if the hook weren't there.
+//! The live side: Claude Code runs `norepeat hook` around its tool calls, and Codex runs
+//! `norepeat hook --codex`. Both pass JSON on standard input. Anything unexpected means
+//! no output, and then they carry on as if the hook weren't there.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -22,6 +22,21 @@ const BLENDER_TIP: &str = "From the norepeat plugin, for Blender work: use the `
     scene.txt with the Write tool (not through the shell), then run `blendpeek build scene.txt -o scene.blend --render \
     view.png --force`. Change it with the Edit tool. To look inside a file: `blendpeek FILE.blend`. Use Python only for \
     what the scene text can't do, such as rigging, sculpting or simulation.";
+
+/// Which program is running the hook. They send the same events but take different answers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Host {
+    Claude,
+    Codex,
+}
+
+/// Codex has no field for a changed result. A hook can only have its own message shown to the
+/// model in place of the result, so the shortened text goes there, under one of these lines.
+const CODEX_SHELL_NOTE: &str =
+    "[norepeat: this is the command's real output. Parts you already have were replaced by \
+    pointers. The exit code and timing are not shown.]";
+const CODEX_TOOL_NOTE: &str =
+    "[norepeat: this is the tool's real result. Parts you already have were replaced by pointers.]";
 
 /// How Claude can recognise the call: `Read of src/a.rs`, `` output of `cargo test` ``.
 pub fn label(tool: &str, input: &Value) -> String {
@@ -45,6 +60,7 @@ pub fn label(tool: &str, input: &Value) -> String {
         "Edit" => format!("the text you put into {}", file()),
         "Bash" | "PowerShell" => format!("output of `{}`", short(s("command"))),
         "Grep" => format!("Grep for `{}`", short(s("pattern"))),
+        "apply_patch" => "your patch".to_string(),
         "WebFetch" => format!("WebFetch of {}", short(s("url"))),
         _ => format!("result of {}", tool.rsplit("__").next().unwrap_or(tool)),
     }
@@ -124,6 +140,81 @@ pub fn shorten(seen: &mut Seen, tool: &str, input: &Value, response: &mut Value)
     }
 }
 
+/// The lines a Codex patch adds, as one text per run of added lines, with the file they go into.
+pub fn patch_adds(patch: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let (mut file, mut open) = (String::new(), false);
+    for line in patch.lines() {
+        let header = ["*** Add File: ", "*** Update File: "]
+            .iter()
+            .find_map(|h| line.strip_prefix(h));
+        if let Some(name) = header {
+            let parts: Vec<&str> = name.trim().split(['/', '\\']).collect();
+            file = parts[parts.len().saturating_sub(3)..].join("/");
+            open = false;
+        } else if let Some(added) = line.strip_prefix('+').filter(|_| !file.is_empty()) {
+            if !open {
+                out.push((file.clone(), String::new()));
+            }
+            let text = &mut out.last_mut().unwrap().1;
+            if open {
+                text.push('\n');
+            }
+            text.push_str(added);
+            open = true;
+        } else {
+            open = false;
+        }
+    }
+    out
+}
+
+/// The same as [`shorten`], for what Codex sends. Returns the characters saved and the text
+/// to show instead of the result.
+pub fn shorten_codex(
+    seen: &mut Seen,
+    tool: &str,
+    input: &Value,
+    response: &Value,
+) -> Option<(usize, String)> {
+    let label = label(tool, input);
+    match tool {
+        // The shell's output arrives as plain text, already cut to what the model gets.
+        "Bash" => {
+            let text = response.as_str().filter(|t| t.len() <= OTHER_MAX)?;
+            let short = seen.take(&label, 1, text, false)?.text;
+            let new = format!("{CODEX_SHELL_NOTE}\n{short}");
+            Some((text.len().checked_sub(new.len())?, new))
+        }
+        // What the model writes is in the conversation too.
+        "apply_patch" => {
+            for (file, text) in patch_adds(input["command"].as_str()?) {
+                seen.add(&format!("what you wrote to {file}"), 1, &text);
+            }
+            None
+        }
+        // Only plain text results: a picture, an error or structured data stays as it is.
+        _ if tool.starts_with("mcp__") => {
+            let plain = response["isError"] != true
+                && response.get("structuredContent").is_none_or(Value::is_null)
+                && response.get("structured_content").is_none_or(Value::is_null);
+            let blocks = response["content"].as_array().filter(|_| plain)?;
+            let texts: Option<Vec<&str>> = blocks
+                .iter()
+                .map(|b| b["text"].as_str().filter(|_| b["type"] == "text"))
+                .collect();
+            let text = texts?.join("\n");
+            if text.len() > OTHER_MAX {
+                return None;
+            }
+            let short = seen.take(&label, 1, &text, false)?.text;
+            let new = format!("{CODEX_TOOL_NOTE}\n{short}");
+            Some((text.len().checked_sub(new.len())?, new))
+        }
+        _ => None,
+    }
+}
+
 fn folder(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
@@ -133,11 +224,19 @@ pub fn claude_dir() -> Option<PathBuf> {
     folder("CLAUDE_CONFIG_DIR").or_else(|| Some(std::env::home_dir()?.join(".claude")))
 }
 
-/// Where the state lives. Claude Code tells hooks where the plugin's data folder is.
-pub fn data_dir() -> Option<PathBuf> {
-    folder("NOREPEAT_DATA")
-        .or_else(|| folder("CLAUDE_PLUGIN_DATA"))
-        .or_else(|| Some(claude_dir()?.join("norepeat")))
+/// Codex's own folder, `~/.codex`.
+pub fn codex_dir() -> Option<PathBuf> {
+    folder("CODEX_HOME").or_else(|| Some(std::env::home_dir()?.join(".codex")))
+}
+
+/// Where the state lives. Claude Code tells hooks where the plugin's data folder is. Codex
+/// does too, but in a place that is hard to find again, so there it is one fixed folder.
+pub fn data_dir(host: Host) -> Option<PathBuf> {
+    let own = || match host {
+        Host::Claude => folder("CLAUDE_PLUGIN_DATA").or_else(|| Some(claude_dir()?.join("norepeat"))),
+        Host::Codex => Some(codex_dir()?.join("norepeat")),
+    };
+    folder("NOREPEAT_DATA").or_else(own)
 }
 
 /// Every folder the counters can be in, for when a person runs the program.
@@ -145,8 +244,9 @@ pub fn data_dirs() -> Vec<PathBuf> {
     if let Some(d) = folder("NOREPEAT_DATA") {
         return vec![d];
     }
+    let codex = codex_dir().map(|c| c.join("norepeat"));
     let Some(claude) = claude_dir() else {
-        return Vec::new();
+        return codex.into_iter().collect();
     };
     let plugins = fs::read_dir(claude.join("plugins").join("data"))
         .into_iter()
@@ -157,7 +257,11 @@ pub fn data_dirs() -> Vec<PathBuf> {
         p.file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("norepeat"))
     };
-    plugins.filter(ours).chain([claude.join("norepeat")]).collect()
+    plugins
+        .filter(ours)
+        .chain([claude.join("norepeat")])
+        .chain(codex)
+        .collect()
 }
 
 /// One file per conversation. A helper agent has its own conversation.
@@ -215,8 +319,28 @@ fn with_state<T>(dir: &Path, path: &Path, f: impl FnOnce(&mut Seen) -> T) -> Opt
     Some(out)
 }
 
+/// The Blender hint for Codex, which doesn't put the plugin's programs on the path.
+fn codex_tip() -> String {
+    let exe = std::env::current_exe().ok();
+    let name = format!("blendpeek{}", std::env::consts::EXE_SUFFIX);
+    let path = exe.as_deref().and_then(Path::parent).map(|d| d.join(name));
+    let path = path.map_or("blendpeek".to_string(), |p| p.display().to_string());
+    format!(
+        "From the norepeat plugin, for Blender work: use the blendpeek program instead of writing Python, it takes \
+         about a third of the text. It is not on the path; run it from the shell by its full path: {path} (called \
+         `blendpeek` below). To build or render a scene: run `blendpeek syntax` once, create scene.txt with \
+         apply_patch (not through the shell), then run `blendpeek build scene.txt -o scene.blend --render view.png \
+         --force`. Change it with apply_patch. To look inside a file: `blendpeek FILE.blend`. Use Python only for \
+         what the scene text can't do, such as rigging, sculpting or simulation."
+    )
+}
+
 /// Handles one event; returns what to print.
-pub fn run(event: &mut Value, dir: &Path) -> Option<Value> {
+pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
+    let blender_tip = || match host {
+        Host::Claude => BLENDER_TIP.to_string(),
+        Host::Codex => codex_tip(),
+    };
     let path = state_file(dir, event)?;
     let name = event["hook_event_name"].as_str()?.to_string();
     if name == "UserPromptSubmit" {
@@ -224,7 +348,7 @@ pub fn run(event: &mut Value, dir: &Path) -> Option<Value> {
         let blender = prompt.contains("blender") || prompt.contains(".blend");
         let tip = blender && with_state(dir, &path, |seen| seen.once("blender tip"))?;
         return tip.then(
-            || json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": BLENDER_TIP } }),
+            || json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": blender_tip() } }),
         );
     }
     if name != "PostToolUse" {
@@ -242,6 +366,27 @@ pub fn run(event: &mut Value, dir: &Path) -> Option<Value> {
     let tool = event["tool_name"].as_str()?.to_string();
     let input = event["tool_input"].take();
     let mut response = event["tool_response"].take();
+
+    if host == Host::Codex {
+        let (tip, short) = with_state(dir, &path, |seen| {
+            let tip = blender(&tool, &input) && seen.once("blender tip");
+            (tip, shorten_codex(seen, &tool, &input, &response))
+        })?;
+        let mut out = json!({});
+        if let Some((saved, text)) = short {
+            // Not continuing with the tool's own result is how Codex takes another text for it.
+            // The work itself goes on.
+            out["continue"] = false.into();
+            out["stopReason"] = format!("norepeat left out {saved} characters the model already has").into();
+            out["reason"] = text.into();
+            note_saving(dir, saved);
+        }
+        if tip {
+            out["hookSpecificOutput"] =
+                json!({ "hookEventName": "PostToolUse", "additionalContext": blender_tip() });
+        }
+        return (out != json!({})).then_some(out);
+    }
 
     let (tip, sizes) = with_state(dir, &path, |seen| {
         let tip = blender(&tool, &input) && seen.once("blender tip");
