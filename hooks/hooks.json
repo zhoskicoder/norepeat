@@ -1,5 +1,6 @@
 {
-  "description": "Replaces tool output that is already in the conversation with a pointer to it, and makes large command output smaller",
+  "description": "Keeps tokens out of the chat: short rules for Claude, a smaller start, no repeated output, and smaller command output",
+  "modules": ["./register.js"],
   "hooks": {
     "PostToolUse": [
       {
@@ -11,6 +12,9 @@
       { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/norepeat", "args": ["hook"], "timeout": 10 }] }
     ],
     "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/norepeat", "args": ["hook"], "timeout": 10 }] }
+    ],
+    "SubagentStart": [
       { "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/norepeat", "args": ["hook"], "timeout": 10 }] }
     ],
     "PreCompact": [

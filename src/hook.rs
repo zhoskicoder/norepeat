@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 use crate::engine::Seen;
-use crate::shrink::{Limits, Shrink};
+use crate::shrink::{hash, Limits, Shrink};
 
 /// Longer results are cut or moved to a file by Claude Code, so Claude doesn't see all of them.
 const SHELL_MAX: usize = 30_000;
@@ -27,6 +27,10 @@ const BLENDER_TIP: &str = "From the norepeat plugin, for Blender work: use the `
     scene.txt with the Write tool (not through the shell), then run `blendpeek build scene.txt -o scene.blend --render \
     view.png --force`. Change it with the Edit tool. To look inside a file: `blendpeek FILE.blend`. Use Python only for \
     what the scene text can't do, such as rigging, sculpting or simulation.";
+
+const HELPER_RULE: &str =
+    "You are a helper: your last message is read by the agent that started you, so give it the \
+    facts, paths and numbers it asked for, and not the story of the work.";
 
 /// Which program is running the hook. They send the same events but take different answers.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -124,6 +128,12 @@ pub fn limits() -> Option<Limits> {
     Some(l)
 }
 
+/// Whether this very output came less than three times.
+fn fewer_than_three(seen: &mut Seen, text: &str) -> bool {
+    let key = hash(text);
+    seen.once(&format!("shrunk {key}")) || seen.once(&format!("shrunk again {key}"))
+}
+
 /// Shortens a tool's response in place: large command output is made smaller, and what the
 /// model already has becomes a pointer. Returns the sizes if anything changed.
 pub fn shorten(
@@ -139,9 +149,12 @@ pub fn shorten(
         let before = text.len();
         // Large output is made smaller first. What is shown then is what counts as seen.
         let small = shrink.and_then(|s| s.apply(input["command"].as_str().unwrap_or(""), text));
+        let new = small.is_none() || fewer_than_three(seen, text);
         let shrunk = small.as_ref().map_or(0, |s| before - s.len());
         let new = match seen.take(&label, 1, small.as_deref().unwrap_or(text), false) {
             Some(short) => short.text,
+            // Asked for a third time: what was left out is wanted.
+            None if !new => return None,
             None => small?,
         };
         let cut = Cut {
@@ -262,8 +275,10 @@ pub fn shorten_codex(
         "Bash" => {
             let text = response.as_str().filter(|t| t.len() <= OTHER_MAX)?;
             let small = shrink.and_then(|s| s.apply(input["command"].as_str().unwrap_or(""), text));
+            let new = small.is_none() || fewer_than_three(seen, text);
             let short = match seen.take(&label, 1, small.as_deref().unwrap_or(text), false) {
                 Some(short) => short.text,
+                None if !new => return None,
                 None => small?,
             };
             let new = format!("{CODEX_SHELL_NOTE}\n{short}");
@@ -298,7 +313,7 @@ pub fn shorten_codex(
     }
 }
 
-fn folder(var: &str) -> Option<PathBuf> {
+pub(crate) fn folder(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
@@ -446,6 +461,21 @@ fn codex_tip() -> String {
     )
 }
 
+/// The short rules on spending fewer tokens: the text of the `lean` skill, so that there is one
+/// place to read and change them. A helper agent's last message is for another agent.
+fn rules(helper: bool) -> Option<String> {
+    let off = |v: std::ffi::OsString| v == "off" || v == "0";
+    if std::env::var_os("NOREPEAT_RULES").is_some_and(off) {
+        return None;
+    }
+    let text = include_str!("../skills/lean/SKILL.md").split("\n---").nth(1)?;
+    let text = text.replace('\r', "").trim().to_string();
+    Some(match helper {
+        true => format!("{text}\n{HELPER_RULE}"),
+        false => text,
+    })
+}
+
 /// Handles one event; returns what to print.
 pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
     let blender_tip = || match host {
@@ -487,17 +517,25 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         }
         return (tip || long).then_some(out);
     }
+    let tell =
+        |text: String| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
+    if name == "SubagentStart" {
+        // A fork has the whole chat, and with it the rules.
+        return rules(true).filter(|_| event["agent_type"] != "fork").map(tell);
+    }
     if name != "PostToolUse" {
         // After compacting or clearing, Claude no longer has the old output. A resumed
         // conversation still does.
-        if name == "SessionStart" {
+        let start = name == "SessionStart";
+        if start {
             clean_up(dir);
-            if event["source"] == "resume" {
-                return None;
-            }
         }
-        let _ = fs::remove_file(path);
-        return None;
+        if !start || event["source"] != "resume" {
+            let _ = fs::remove_file(&path);
+        }
+        // What the rules save was only measured with Claude. In Codex they are a skill to ask for.
+        let text = rules(false).filter(|_| start && host == Host::Claude)?;
+        return with_state(dir, &path, |seen| seen.once("rules"))?.then(|| tell(text));
     }
     let tool = event["tool_name"].as_str()?.to_string();
     let input = event["tool_input"].take();

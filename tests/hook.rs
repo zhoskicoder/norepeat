@@ -105,7 +105,13 @@ fn compacting_and_clearing_forget_but_resuming_does_not() {
     let t = text(60);
     let starts = |source: &str| c.event(json!({ "hook_event_name": "SessionStart", "source": source }));
     assert_eq!(c.bash("cat a", &t), None);
-    assert!(starts("resume").is_none());
+    // A resumed chat still has its output, but it may be from before the plugin was installed.
+    let told = starts("resume").unwrap().to_string();
+    assert!(
+        told.contains("SessionStart") && told.contains("fewer tokens"),
+        "{told}"
+    );
+    assert_eq!(starts("resume"), None);
     assert!(c.bash("cat a", &t).is_some());
     for e in ["PreCompact", "PostCompact"] {
         c.event(json!({ "hook_event_name": e, "trigger": "auto" }));
@@ -113,9 +119,30 @@ fn compacting_and_clearing_forget_but_resuming_does_not() {
         assert!(c.bash("cat a", &t).is_some());
     }
     for s in ["clear", "compact", "startup"] {
-        starts(s);
+        assert!(starts(s).unwrap().to_string().contains("fewer tokens"));
         assert_eq!(c.bash("cat a", &t), None, "after {s}");
     }
+}
+
+#[test]
+fn helper_agents_get_the_rules_too_and_they_can_be_switched_off() {
+    let c = Chat::new("rules");
+    let event = |kind: &str| json!({ "session_id": "s-1", "agent_id": "a1", "agent_type": kind, "hook_event_name": "SubagentStart" });
+    let out: Value = serde_json::from_str(&c.raw_with(event("Explore").to_string().as_bytes(), &[])).unwrap();
+    let text = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(
+        text.starts_with("# Spend fewer tokens") && text.contains("You are a helper"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("disable-model-invocation") && text.len() < 1500,
+        "{text}"
+    );
+    assert_eq!(c.raw_with(event("fork").to_string().as_bytes(), &[]), "");
+    let off = [("NOREPEAT_RULES", "off")];
+    assert_eq!(c.raw_with(event("Explore").to_string().as_bytes(), &off), "");
+    let start = json!({ "session_id": "s-1", "hook_event_name": "SessionStart", "source": "startup" });
+    assert_eq!(c.raw_with(start.to_string().as_bytes(), &off), "");
 }
 
 #[test]
@@ -309,6 +336,81 @@ fn scan_adds_up_a_small_log() {
     );
 }
 
+/// An answer. Fresh input, written to the cache for an hour, read from it, and output, in thousands.
+fn paid(id: &str, model: &str, time: &str, n: [u64; 4]) -> Value {
+    json!({ "type": "assistant", "timestamp": format!("2026-12-01T{time}:00.000Z"), "message": { "role": "assistant",
+        "id": id, "model": model, "content": [{ "type": "text", "text": id }], "usage": {
+        "input_tokens": n[0] * 1000, "cache_creation_input_tokens": n[1] * 1000, "cache_read_input_tokens": n[2] * 1000,
+        "output_tokens": n[3] * 1000, "cache_creation": { "ephemeral_1h_input_tokens": n[1] * 1000 } } } })
+}
+
+#[test]
+fn scan_prices_a_start_that_was_cached_as_cached() {
+    let c = Chat::new("scan-start");
+    fs::create_dir_all(c.dir.join("p")).unwrap();
+    let tool = |name: &str, n: usize| json!({ "name": name, "text": "x".repeat(n) });
+    // 37,000 characters of a tool that is never used, about 10,000 tokens.
+    let tools = json!([tool("ToolSearch", 10), tool("Giant", 36_992)]);
+    for i in 0..12 {
+        let opus = |n: usize, k| {
+            let mut m = paid(&format!("m{i}-{n}"), "claude-opus-5-5", "10:00", k);
+            m["message"]["content"] = json!([{ "type": "tool_use", "id": "t", "name": "Read", "input": {} }]);
+            m
+        };
+        let log = [
+            json!({ "type": "attachment", "attachment": { "type": "prompt_snapshot", "tools": tools } }),
+            opus(1, [0, 1, 30, 0]), // 0.0080 + 0.0060
+            opus(2, [0, 0, 31, 0]), // 0.0062
+            opus(3, [0, 0, 31, 0]), // 0.0062
+        ];
+        let lines: Vec<String> = log.iter().map(Value::to_string).collect();
+        fs::write(c.dir.join(format!("p/{i}.jsonl")), lines.join("\n") + "\n").unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .arg("scan")
+        .arg(&c.dir)
+        .output()
+        .unwrap();
+    let o = String::from_utf8(out.stdout).unwrap();
+    // The tool was read from the cache in each of 3 turns: 0.0020 each time, in 12 chats.
+    assert!(o.contains("list prices: $0.32 "), "{o}");
+    assert!(o.contains("would have saved about 22.7% of that ($0.07)"), "{o}");
+}
+
+#[test]
+fn scan_adds_up_the_money() {
+    let c = Chat::new("scan-money");
+    fs::create_dir_all(&c.dir).unwrap();
+    let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5-5");
+    let log = [
+        paid("m1", opus, "10:00", [0, 100, 0, 10]),     // 0.80 + 0.20
+        paid("m2", opus, "10:30", [0, 10, 100, 10]),    // 0.08 + 0.02 + 0.20
+        paid("m3", opus, "12:00", [0, 120, 0, 0]),      // 0.96, of which 110K again: 0.858
+        paid("m4", sonnet, "12:01", [0, 120, 0, 0]),    // 0.48, all of it again: 0.468
+        paid("m5", "<other>", "12:02", [1, 0, 0, 100]), // no price, also for what it writes
+    ];
+    let lines: Vec<String> = log.iter().map(Value::to_string).collect();
+    fs::write(c.dir.join("a.jsonl"), lines.join("\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .arg("scan")
+        .arg(&c.dir)
+        .output()
+        .unwrap();
+    let o = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        "list prices: $2.74 ",
+        "  85%  putting text into the cache",
+        "  15%  what Claude writes",
+        "  48.4% ($1.33) went to sending a whole chat again",
+        "    17.1%  1x changing the model",
+        "    31.3%  1x a break of more than an hour",
+        "(1 turns of models without a known price",
+        "would have saved about 0.0% of that ($0.00)",
+    ] {
+        assert!(o.contains(line), "{line}\n{o}");
+    }
+}
+
 fn build_log(n: usize) -> String {
     (1..=n)
         .map(|i| format!("   Compiling crate-{i} v0.{i}.0 (registry+https://example.test/index)\n"))
@@ -324,7 +426,7 @@ fn large_command_output_is_made_smaller_and_kept_in_a_file() {
     assert!(lines[0].contains("crate-1 "), "{out}");
     assert!(out.contains("error: could not compile crate-150"), "{out}");
     assert!(
-        out.contains("lines left out]") && out.contains("crate-300 "),
+        out.contains("[norepeat: 146 more lines like these]") && out.contains("crate-300 "),
         "{out}"
     );
     assert!(out.len() < log.len() / 4);
@@ -342,7 +444,9 @@ fn large_command_output_is_made_smaller_and_kept_in_a_file() {
     assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 300);
     // The same output again is a repeat of what was shown.
     let again = c.bash("cd app && cargo build", &log).unwrap();
-    assert!(again.starts_with("[norepeat: nothing new."), "{again}");
+    assert_eq!(again, out);
+    // And a third time means that Claude wants to see it.
+    assert_eq!(c.bash("cd app && cargo build", &log), None);
     // A file read through the shell stays whole, and so does anything read back from the store.
     assert_eq!(c.bash("cat notes.txt", &text(400)), None);
     let back = format!("grep -n crate {}", file.display());
@@ -366,8 +470,9 @@ fn shrinking_can_be_switched_off_or_tuned() {
         ),
         ""
     );
+    let mixed = (0..300).map(|i| format!("{} {i} came by\n", ["fox", "owl"][i % 2]));
     let out = run(
-        &build_log(300).replace("crate", "unit"),
+        &mixed.collect::<String>(),
         &[("NOREPEAT_SHRINK", "head=3,tail=2")],
     );
     let out: Value = serde_json::from_str(&out).unwrap();
@@ -458,7 +563,7 @@ fn scan_counts_large_output_and_long_turns() {
     };
     let o = scan("lines=80");
     assert!(
-        o.contains("large command output made smaller (1 results, 8"),
+        o.contains("large command output made smaller (1 results, 9"),
         "{o}"
     );
     assert!(
@@ -467,7 +572,7 @@ fn scan_counts_large_output_and_long_turns() {
     );
     // 15,000 tokens of output stayed for two turns; about nine tenths of it would have gone.
     assert!(
-        o.contains("would have saved 4.") && o.contains("% of the input"),
+        o.contains("would have left out 4.") && o.contains("% of all input"),
         "{o}"
     );
     assert!(
@@ -476,5 +581,5 @@ fn scan_counts_large_output_and_long_turns() {
     );
     assert!(!c.dir.join("full").exists()); // the report writes nothing
     let o = scan("off");
-    assert!(o.contains("would have saved 0.0% of the input"), "{o}");
+    assert!(o.contains("would have left out 0.0% of all input"), "{o}");
 }

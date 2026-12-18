@@ -4,20 +4,25 @@ use std::process::ExitCode;
 
 use norepeat::hook::{self, Host};
 use norepeat::scan::Report;
+use norepeat::start;
 
 const HELP: &str = "\
-norepeat: keeps Claude Code and Codex from paying for tool output they don't need
+norepeat: keeps tokens out of Claude Code and Codex chats that nobody needs there
 
   norepeat scan [DIR] [--top N]   what cost the most in past Claude Code chats, and what would
                                   have been saved (DIR: a folder of session logs; default:
                                   ~/.claude/projects)
   norepeat scan --codex [DIR]     the same for Codex chats (default: ~/.codex/sessions)
-  norepeat saved                  what the plugin has saved since it was installed
+  norepeat start --show           what a chat no longer starts with, and why
+  norepeat saved                  what was left out of tool results since it was installed
   norepeat hook                   run by Claude Code, with the event as JSON on standard input
   norepeat hook --codex           the same, run by Codex
 
 Environment variables:
-  NOREPEAT_OFF=1                  switch the hook off
+  NOREPEAT_OFF=1                  switch everything off
+  NOREPEAT_START=off              leave the start of a chat as it is
+  NOREPEAT_KEEP=NAME,NAME         tools, connectors or skills that always stay in front
+  NOREPEAT_RULES=off              don't give Claude the short rules on spending fewer tokens
   NOREPEAT_SHRINK=off             leave large command output whole. Or change the limits, for
                                   example lines=200,chars=15000,head=60,tail=60,trouble=40
                                   (`scan` uses the same limits, to try them on past chats)
@@ -33,6 +38,10 @@ fn main() -> ExitCode {
                 eprintln!("norepeat: unknown option '{a}' for hook");
                 return ExitCode::from(2);
             }
+        },
+        Some("start") => match start::run(args.get(1).is_some_and(|a| a == "--show")) {
+            Some(text) => println!("{text}"),
+            None => return ExitCode::from(1),
         },
         Some("scan") => return scan(&args[1..]),
         Some("saved") => {

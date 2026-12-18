@@ -1,12 +1,12 @@
 {
   "name": "norepeat",
   "owner": { "name": "zhoskicoder" },
-  "description": "Saves tokens in Claude Code and Codex: no repeated output, a waste report, and short text for Blender",
+  "description": "Saves tokens in Claude Code and Codex: smaller chats from the start, no repeated output, a cost report, and short text for Blender",
   "plugins": [
     {
       "name": "norepeat",
       "source": "./",
-      "description": "Replaces output Claude already has with a one-line pointer, shows where tokens went, and builds Blender scenes from short text"
+      "description": "Keeps unused tools, skills and connectors out of every chat, gives Claude short rules against waste, shrinks and de-duplicates output, shows what your chats cost, and builds Blender scenes from short text"
     }
   ]
 }

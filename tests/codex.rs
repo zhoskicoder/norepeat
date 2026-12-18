@@ -116,7 +116,7 @@ fn a_repeated_command_becomes_a_pointer() {
 
     // New lines around the old ones stay.
     let more = format!("== start\n{t}== 3 tests failed\n");
-    let out = c.shell("cargo test", &more).unwrap();
+    let out = c.shell("node check.js", &more).unwrap();
     let shown = out["reason"].as_str().unwrap();
     assert!(
         shown.contains("== start\n[norepeat: 60 lines skipped") && shown.ends_with("== 3 tests failed"),
@@ -598,7 +598,7 @@ fn large_output_of_a_direct_shell_call_is_made_smaller() {
         "{shown}"
     );
     assert!(
-        shown.contains("lines left out]") && shown.len() < log.len() / 4,
+        shown.contains("[norepeat: 297 more lines like these]") && shown.len() < log.len() / 4,
         "{shown}"
     );
     let file = fs::read_dir(c.dir.join("full"))
@@ -615,4 +615,11 @@ fn large_output_of_a_direct_shell_call_is_made_smaller() {
     );
     assert_eq!(inside, None);
     assert_eq!(fs::read_dir(c.dir.join("full")).unwrap().count(), 1);
+}
+
+#[test]
+fn both_programs_have_the_same_rules() {
+    let body = |t: &'static str| t.split("\n---").nth(1).unwrap().replace('\r', "");
+    let claude = body(include_str!("../skills/lean/SKILL.md"));
+    assert_eq!(claude, body(include_str!("../codex/skills/lean/SKILL.md")));
 }

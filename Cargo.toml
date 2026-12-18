@@ -1,6 +1,6 @@
 [package]
 name = "norepeat"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Keeps Claude Code and Codex from paying for tool output they do not need: repeats become a one-line pointer and large command output is made smaller"

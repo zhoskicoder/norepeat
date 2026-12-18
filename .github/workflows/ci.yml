@@ -25,5 +25,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node --test tests/start.test.mjs
       - run: cargo test --locked
         working-directory: blendpeek
