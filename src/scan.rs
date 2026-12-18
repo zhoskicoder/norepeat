@@ -13,7 +13,9 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use crate::engine::Seen;
-use crate::hook::{label, shorten};
+use crate::hook::{label, shorten, Host};
+
+mod codex;
 
 /// An image counts like this many characters when sharing out the growth of one turn.
 const IMAGE: usize = 4000;
@@ -22,8 +24,6 @@ const CHARS_PER_TOKEN: f64 = 3.0;
 
 const START: &str = "what each chat starts with (tools, skills, connectors, instructions)";
 const SUMMARY: &str = "what is left after compacting (the same, plus the summary)";
-const OWN: &str = "Claude's own words, thinking and tool calls";
-const MESSAGES: &str = "your messages and reminders";
 
 /// Something in the chat since turn `at`.
 struct Live {
@@ -32,6 +32,8 @@ struct Live {
     tokens: f64,
     /// Part of it that norepeat would have left out.
     cut: f64,
+    /// It came out of Codex's script tool, where a plugin can't change it.
+    inside: bool,
     at: u64,
 }
 
@@ -40,6 +42,7 @@ struct Pending {
     label: Option<String>,
     chars: usize,
     cut: usize,
+    inside: bool,
     image: bool,
 }
 
@@ -71,8 +74,11 @@ struct Start {
 
 #[derive(Default)]
 pub struct Report {
+    host: Host,
     pub logs: usize,
     pub chats: usize,
+    /// Conversations of helper agents, which Codex keeps in files of their own.
+    helpers: usize,
     pub turns: u64,
     pub input: f64,
     pub output: u64,
@@ -81,6 +87,9 @@ pub struct Report {
     results: u64,
     cuts: u64,
     cut_tokens: f64,
+    /// The same for repeats inside Codex's script tool.
+    inside: u64,
+    inside_tokens: f64,
     groups: HashMap<String, f64>,
     labels: HashMap<String, (u64, f64)>,
     /// Characters and tokens of turns where both are known.
@@ -228,11 +237,29 @@ impl Start {
 }
 
 impl Report {
+    fn own(&self) -> &'static str {
+        match self.host {
+            Host::Claude => "Claude's own words, thinking and tool calls",
+            Host::Codex => "Codex's own words, thinking and tool calls",
+        }
+    }
+
+    fn messages(&self) -> &'static str {
+        match self.host {
+            Host::Claude => "your messages and reminders",
+            Host::Codex => "your messages and notes from the app",
+        }
+    }
+
     fn end(&mut self, t: &mut Talk) {
         for l in t.live.drain(..) {
             let turns = (t.paid - l.at) as f64;
             *self.groups.entry(l.group).or_default() += l.tokens * turns;
-            self.cut_tokens += l.cut * turns;
+            if l.inside {
+                self.inside_tokens += l.cut * turns;
+            } else {
+                self.cut_tokens += l.cut * turns;
+            }
             if let Some(label) = l.label {
                 let c = self.labels.entry(label).or_default();
                 c.0 += 1;
@@ -248,23 +275,25 @@ impl Report {
     /// A new answer from Claude: the input grew by what came since the last one.
     fn turn(&mut self, t: &mut Talk, input: f64, new: bool) {
         let at = t.paid;
+        let (own, messages) = (self.own(), self.messages());
         let mut live = |group: &str, tokens: f64| {
             t.live.push(Live {
                 group: group.into(),
                 label: None,
                 tokens,
                 cut: 0.0,
+                inside: false,
                 at,
             })
         };
         if t.turns == 0 {
             live(if t.compacted { SUMMARY } else { START }, input);
         } else {
-            live(OWN, t.output as f64);
+            live(own, t.output as f64);
             let grown = (input - t.input - t.output as f64).max(0.0);
             let total: usize = t.pending.iter().map(|p| p.chars).sum();
             if total == 0 {
-                live(MESSAGES, grown);
+                live(messages, grown);
             } else if grown > 0.0 {
                 let each = grown / total as f64;
                 if !t.pending.iter().any(|p| p.image) && total > 2000 {
@@ -278,6 +307,7 @@ impl Report {
                         label: p.label,
                         tokens,
                         cut,
+                        inside: p.inside,
                         at,
                     });
                 }
@@ -359,12 +389,13 @@ impl Report {
                         .sum(),
                 };
                 if text > 0 {
-                    let group = MESSAGES.to_string();
+                    let group = self.messages().to_string();
                     t.pending.push(Pending {
                         group,
                         label: None,
                         chars: text,
                         cut: 0,
+                        inside: false,
                         image: false,
                     });
                 }
@@ -418,6 +449,7 @@ impl Report {
                         label,
                         chars: chars + 40,
                         cut: cut.min(chars),
+                        inside: false,
                         image,
                     });
                 }
@@ -431,12 +463,22 @@ impl Report {
         }
     }
 
-    pub fn of(dir: &Path) -> Report {
+    /// Reads every log under `dir`, as written by Claude Code or by Codex.
+    pub fn of(dir: &Path, host: Host) -> Report {
         let mut files = Vec::new();
         logs(dir, &mut files);
         files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-        let (mut r, mut counted) = (Report::default(), HashSet::new());
-        files.iter().for_each(|f| r.file(f, &mut counted));
+        let mut r = Report {
+            host,
+            ..Report::default()
+        };
+        let mut counted = HashSet::new();
+        for f in &files {
+            match host {
+                Host::Claude => r.file(f, &mut counted),
+                Host::Codex => r.codex_file(f, &mut counted),
+            }
+        }
         r
     }
 
@@ -444,10 +486,16 @@ impl Report {
     fn connectors(&self, per_token: f64) -> Vec<(String, f64, u64)> {
         let mut out: BTreeMap<String, (f64, u64)> = BTreeMap::new();
         for (key, n) in &self.start.connectors {
-            let name = self.names.get(key).unwrap_or(key).clone();
+            let name = match self.host {
+                Host::Claude => self.names.get(key).unwrap_or(key).clone(),
+                Host::Codex => key.strip_prefix("codex_apps__").unwrap_or(key).to_string(),
+            };
             let c = out.entry(name).or_default();
             c.0 += *n as f64 / per_token;
-            c.1 += self.connector_calls.get(key).copied().unwrap_or(0);
+            c.1 += match self.host {
+                Host::Claude => self.connector_calls.get(key).copied().unwrap_or(0),
+                Host::Codex => self.codex_calls(key),
+            };
         }
         let mut out: Vec<_> = out.into_iter().map(|(k, v)| (k, v.0, v.1)).collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -469,8 +517,13 @@ impl Report {
         } else {
             CHARS_PER_TOKEN
         };
+        let helpers = match self.helpers {
+            0 => String::new(),
+            1 => " and 1 helper agent".to_string(),
+            n => format!(" and {n} helper agents"),
+        };
         let mut o = format!(
-            "{} chats, {} turns, {} input tokens, {} output tokens\n\
+            "{} chats{helpers}, {} turns, {} input tokens, {} output tokens\n\
              Every turn sends the whole chat again: {} tokens per turn on average.\n\n\
              where the input went\n",
             self.chats,
@@ -492,8 +545,21 @@ impl Report {
             self.cuts,
             self.results
         );
+        if self.inside > 0 {
+            o += &format!(
+                "  another {:.1}% was repeated output inside Codex's script tool, which a plugin \
+                 can't change ({} results)\n",
+                pct(self.inside_tokens),
+                self.inside
+            );
+        }
 
         if self.start.tokens > 0.0 {
+            // The parts can't add up to more than the whole. If they would, instructions and
+            // tool descriptions take fewer tokens for their size than tool output does.
+            let start = &self.start;
+            let listed: usize = start.parts.values().chain(start.connectors.values()).sum();
+            let per_token = per_token.max(listed as f64 / start.tokens);
             let connectors = self.connectors(per_token);
             o += &format!(
                 "\nyour newest chat started with {} tokens, about:\n",

@@ -1,6 +1,6 @@
 [package]
 name = "norepeat"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Keeps Claude Code and Codex from paying twice for text they already have: repeated tool output becomes a one-line pointer"

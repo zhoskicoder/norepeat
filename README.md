@@ -5,10 +5,10 @@ A plugin for Claude Code and Codex that saves tokens by itself, and a report tha
 It does three things:
 
 1. **Stops repeats.** When a tool returns something Claude already has in the chat, Claude gets one line that points to it instead. If a file changed, Claude gets only the changed part.
-2. **Finds waste.** `/norepeat:waste` reads your past Claude Code chats and shows what took the most tokens, including connectors and skills that sit in every chat and are never used.
+2. **Finds waste.** `/norepeat:waste` reads your past chats and shows what took the most tokens, including connectors and skills that sit in every chat and are never used.
 3. **Makes Blender work shorter.** When you mention Blender, Claude is told to use [blendpeek](blendpeek/README.md), which is included: it builds scenes from short text instead of Python, and prints summaries of `.blend` files.
 
-In Codex it does the first and the third. See [Codex](#codex) for what is different there.
+It does the same in Codex, with one exception: the Codex desktop app runs its commands in a way that doesn't let a plugin shorten their results. See [Codex](#codex).
 
 ## What it looks like
 
@@ -24,7 +24,7 @@ export const value30 = compute(30, "changed");
 
 It depends on what you do, so run the report on your own chats. Measured here:
 
-- **Repeats: little.** Over the chats of one heavy user (about 24,000 turns), it would have saved 0.3% of all input tokens. Claude Code already avoids reading an unchanged file twice, so what is left are files printed through the shell, changed files and repeated command output.
+- **Repeats: little.** Over the chats of one heavy user (about 24,000 turns), it would have saved 0.3% of all input tokens. Claude Code already avoids reading an unchanged file twice, so what is left are files printed through the shell, changed files and repeated command output. In chats from the Codex desktop app (about 2,100 turns), 1.6% of all input was repeated output, and there the plugin can't remove it.
 - **Connectors and skills: more, but you have to act.** In the same chats, 36% of all input was what each chat starts with: tools, connectors, skills, instructions and, after compacting, the summary. Every turn sends all of that again. Only 32 of 166 skills had ever been used. The report lists what you can switch off.
 - **Blender: 24% to 37% fewer generated tokens.** Six scenes built by fresh agents took 24% fewer tokens than with Python. A seventh, a campsite built 8 times each way, took 37% fewer and cost 18% less; that one was also used to improve the format. The scenes were similar, with a little more detail in the Python ones.
 
@@ -61,6 +61,7 @@ Stopping repeats and the Blender hint need nothing from you. For the rest:
 |---|---|
 | `/norepeat:waste` | Claude runs the report and tells you what to change |
 | `norepeat scan` | the report itself. `--top 20` lists more single results, `--top 0` none |
+| `norepeat scan --codex` | the same report for Codex chats |
 | `norepeat saved` | what has been saved since you installed the plugin |
 | `NOREPEAT_OFF=1` | environment variable that switches the automatic part off |
 
@@ -79,15 +80,16 @@ Codex doesn't run a plugin's hooks until you have looked at them. Approve the fi
 
 What is different in Codex:
 
+- **Repeats are stopped only where Codex runs a command itself.** That is the default in the terminal version. The desktop app runs its commands from inside a script tool. A hook's text reaches the model there, but the script still gets the original result, so there is nothing a plugin can shorten. norepeat leaves those calls alone, and the report shows how much repeated output there was.
 - **What is covered.** Shell commands and connector (MCP) tools that return plain text. What Codex wrote with `apply_patch` counts as seen.
 - **How a result is shortened.** Codex doesn't let a hook change a result, only put its own message in the result's place. norepeat uses that, so Codex's list of hooks shows it as having stopped the result. The work goes on as usual.
 - **No exit code.** A shortened shell result doesn't show the command's exit code or timing. A result with nothing to leave out is untouched and shows both.
 - **Blender.** The skill is `$blender`. Codex doesn't put the plugin's programs on the path, so the hint gives Codex the full path of `blendpeek`.
-- **No report.** `norepeat scan` and the waste skill read Claude Code's chats only.
+- **The report.** `norepeat scan --codex` reads Codex's chats in `~/.codex/sessions`, and the `$waste` skill has Codex run it and explain it. Helper agents have chats of their own there, and are counted.
 
 To run `norepeat saved` yourself, use the copy in the plugin's `bin` folder under `~/.codex/plugins/cache/norepeat`. Remove the plugin with `codex plugin remove norepeat@norepeat`.
 
-This was checked with Codex 0.178 on Windows: it installs the plugin, lists the skill and finds the five hooks, and the hook command runs through both PowerShell and cmd. The answers the program gives follow Codex's published format and source. It has not been tried in a live Codex chat yet.
+This was checked with Codex 0.178 on Windows: it installs the plugin, lists the skill and finds the five hooks, and the hook command runs through both PowerShell and cmd. The answers the program gives follow Codex's published format and source. The report was run on 27 chats from the desktop app, and its totals match a separate count. The automatic part has not been tried in a live Codex chat yet.
 
 ## How it stays safe
 
@@ -102,13 +104,13 @@ This was checked with Codex 0.178 on Windows: it installs the plugin, lists the 
 
 Claude Code runs `norepeat hook` after each tool call (a `PostToolUse` hook) and passes the result as JSON. If the plugin finds a repeat, it returns the shorter text as `updatedToolOutput`. Older versions of Claude Code ignore that for some tools; this was tested with 2.1.332 on Windows. Covered are Read, Bash, PowerShell, Grep, WebFetch and connector (MCP) tools, and what Claude wrote with Write and Edit counts as seen.
 
-Codex runs `norepeat hook --codex` the same way. It has no field for a changed result, so the shorter text is returned as the hook's message with `continue: false`, which Codex shows the model in place of the result.
+Codex runs `norepeat hook --codex` the same way. It has no field for a changed result, so the shorter text is returned as the hook's message with `continue: false`, which Codex shows the model in place of the result. Calls made from Codex's script tool have ids that start with `exec-`, and for those the program does nothing.
 
 ## Limitations
 
 - It can't shrink what is already in the chat, what a chat starts with, or Claude's own words.
 - The plugin's own cost is two short skill descriptions in each chat, about 60 tokens, and about 10 milliseconds per tool call.
-- The report reads Claude Code's log files, whose format isn't documented and may change.
+- The report reads Claude Code's and Codex's log files, whose formats aren't documented and may change.
 - Sizes of connectors and skills in the report are estimates from their text. The shares of input come from the token counts in the logs.
 
 ## Similar tools

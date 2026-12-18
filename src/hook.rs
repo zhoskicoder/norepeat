@@ -24,8 +24,9 @@ const BLENDER_TIP: &str = "From the norepeat plugin, for Blender work: use the `
     what the scene text can't do, such as rigging, sculpting or simulation.";
 
 /// Which program is running the hook. They send the same events but take different answers.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Host {
+    #[default]
     Claude,
     Codex,
 }
@@ -368,9 +369,15 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
     let mut response = event["tool_response"].take();
 
     if host == Host::Codex {
+        // A call made from inside Codex's script tool hands its result to the script, and a
+        // hook's text can't take its place. Whether the model gets to see that result is up to
+        // the script, so it doesn't count as seen either. Such calls have ids of their own.
+        let id = event["tool_use_id"].as_str().unwrap_or("");
+        let inside = id.starts_with("exec-") && tool != "apply_patch";
         let (tip, short) = with_state(dir, &path, |seen| {
             let tip = blender(&tool, &input) && seen.once("blender tip");
-            (tip, shorten_codex(seen, &tool, &input, &response))
+            let short = (!inside).then(|| shorten_codex(seen, &tool, &input, &response));
+            (tip, short.flatten())
         })?;
         let mut out = json!({});
         if let Some((saved, text)) = short {

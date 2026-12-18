@@ -310,10 +310,8 @@ fn the_plugin_files_run_the_program() {
     assert!(cargo.contains(&format!("version = {}", manifest["version"])));
     assert_eq!(manifest["version"], read(".claude-plugin/plugin.json")["version"]);
     assert_eq!(manifest["hooks"], "./codex/hooks.json");
-    assert!(root
-        .join(manifest["skills"].as_str().unwrap())
-        .join("blender/SKILL.md")
-        .is_file());
+    let skills = root.join(manifest["skills"].as_str().unwrap());
+    assert!(skills.join("blender/SKILL.md").is_file() && skills.join("waste/SKILL.md").is_file());
     let market = read(".agents/plugins/marketplace.json");
     assert_eq!(market["plugins"][0]["name"], manifest["name"]);
     assert_eq!(market["plugins"][0]["source"]["path"], "./");
@@ -373,4 +371,211 @@ fn the_plugin_files_run_the_program() {
             assert!(data.join("s.seen").is_file(), "{name} did not run the program");
         }
     }
+}
+
+#[test]
+fn calls_inside_the_script_tool_are_left_alone() {
+    let c = Chat::new("inside");
+    let t = text(60);
+    let inside = |id: &str| {
+        c.event(
+            json!({ "hook_event_name": "PostToolUse", "tool_use_id": id, "tool_name": "Bash",
+            "tool_input": { "command": "cat a" }, "tool_response": t }),
+        )
+    };
+    assert!(inside("exec-0c1d2e3f").is_none());
+    assert!(
+        inside("exec-4a5b6c7d").is_none(),
+        "the script gets the result whatever a hook says"
+    );
+    // The script may not have shown it to the model, so it doesn't count as seen either.
+    assert!(c.shell("cat a", &t).is_none());
+    assert!(c.shell("cat a", &t).is_some());
+}
+
+/// Lines of a Codex session log.
+fn item(payload: Value) -> Value {
+    json!({ "timestamp": "2026-01-01T00:00:00Z", "type": "response_item", "payload": payload })
+}
+
+fn says(role: &str, text: &str) -> Value {
+    let kind = if role == "assistant" {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    item(json!({ "type": "message", "role": role, "content": [{ "type": kind, "text": text }] }))
+}
+
+fn done(item: Value) -> Value {
+    json!({ "type": "event_msg", "payload": { "type": "item_completed", "item": item } })
+}
+
+fn answer(id: &str, input: u64, output: u64) -> Value {
+    json!({ "type": "token_usage_record", "payload": { "response_id": id,
+        "usage": { "input_tokens": input, "cached_input_tokens": input / 2, "output_tokens": output } } })
+}
+
+fn scan(dir: &PathBuf, logs: &[(&str, Vec<Value>)]) -> String {
+    fs::create_dir_all(dir).unwrap();
+    for (name, lines) in logs {
+        let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(dir.join(name), lines.join("\n") + "\n{broken").unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .args(["scan", "--codex", "--top", "3"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn scan_adds_up_codex_logs() {
+    let t = text(60);
+    let script = |id: &str| {
+        item(
+            json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": "text(await tools.exec_command({cmd:`type a.txt`}))" }),
+        )
+    };
+    let ran = |id: &str| {
+        done(
+            json!({ "type": "CommandExecution", "id": id, "command": ["powershell.exe", "-Command", "type a.txt"], "aggregated_output": t, "exit_code": 0 }),
+        )
+    };
+    let printed = |id: &str| {
+        item(
+            json!({ "type": "custom_tool_call_output", "call_id": id, "output": [
+            { "type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+            { "type": "input_text", "text": t }] }),
+        )
+    };
+    // A command Codex runs itself, not from a script.
+    let other: String = (1..=60)
+        .map(|i| format!("row {i} of another file with enough text in it\n"))
+        .collect();
+    let shell = |id: &str| {
+        item(
+            json!({ "type": "function_call", "call_id": id, "name": "shell_command", "arguments": "{\"command\":\"type b.txt\"}" }),
+        )
+    };
+    let shown = |id: &str| {
+        item(
+            json!({ "type": "function_call_output", "call_id": id, "output": format!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\n{other}") }),
+        )
+    };
+    let skills = "<skills_instructions>\n## Skills\n### Skill roots\n- `r0` = `C:/Users/u/.codex/skills`\n\
+        - one: does one thing (file: r0/one/SKILL.md)\n- pack:two: (file: r0/two/SKILL.md)\n</skills_instructions>";
+    let tools = format!(
+        "<tools>\nDeferred tool namespaces:\n- mcp__apps__mail: {}\n</tools>",
+        "m".repeat(900)
+    );
+    let chat = vec![
+        json!({ "type": "session_meta", "payload": { "id": "a", "source": "vscode", "thread_source": "user", "base_instructions": { "text": "b".repeat(2000) } } }),
+        says("developer", skills),
+        says("developer", &tools),
+        item(json!({ "type": "additional_tools", "tools": [
+            { "type": "namespace", "name": "mcp__big", "description": "d".repeat(900), "tools": [{ "name": "go" }] },
+            { "type": "namespace", "name": "functions", "tools": [{ "name": "exec", "description": "e".repeat(500) }] }] })),
+        says(
+            "user",
+            "read C:\\Users\\u\\.codex\\skills\\one\\SKILL.md and build it",
+        ),
+        script("c1"),
+        answer("r1", 1000, 50),
+        ran("exec-1"),
+        printed("c1"),
+        script("c2"),
+        answer("r2", 2050, 50),
+        ran("exec-2"),
+        done(json!({ "type": "McpToolCall", "id": "exec-3", "server": "apps", "tool": "mail_send" })),
+        printed("c2"),
+        shell("c3"),
+        answer("r3", 3100, 50),
+        shown("c3"),
+        shell("c4"),
+        answer("r4", 4150, 50),
+        shown("c4"),
+        item(
+            json!({ "type": "function_call", "call_id": "c5", "namespace": "mcp__big", "name": "go", "arguments": "{}" }),
+        ),
+        answer("r5", 5200, 50),
+        item(json!({ "type": "function_call_output", "call_id": "c5", "output": "ok" })),
+        says("assistant", "done"),
+        answer("r6", 5300, 50),
+    ];
+    // A helper agent's log starts with its own entry, then its parent's, and may repeat the
+    // parent's lines.
+    let mut helper = vec![
+        json!({ "type": "session_meta", "payload": { "id": "h", "source": { "subagent": {} }, "thread_source": "subagent" } }),
+    ];
+    helper.extend(chat[..9].to_vec());
+    helper.push(answer("h1", 500, 10));
+    let o = scan(&Chat::new("scan").dir, &[("a.jsonl", chat), ("b.jsonl", helper)]);
+
+    assert!(
+        o.contains("1 chats and 1 helper agent, 7 turns, 21K input tokens, 310 output tokens"),
+        "{o}"
+    );
+    assert!(o.contains("results of shell commands"), "{o}");
+    assert!(o.contains("Codex's own words"), "{o}");
+    // The second script printed what the first did, and so did the second shell command.
+    assert!(o.contains("(1 of 5 results)"), "{o}");
+    assert!(
+        o.contains("inside Codex's script tool") && o.contains("(1 results)"),
+        "{o}"
+    );
+    assert!(o.contains("your newest chat started with 1.0K tokens"), "{o}");
+    assert!(o.contains("2 connectors and plugins with tools"), "{o}");
+    assert!(
+        o.contains("      1  big") && o.contains("      1  apps__mail"),
+        "{o}"
+    );
+    assert!(o.contains("skills: 1 of 2 were ever used"), "{o}");
+    assert!(
+        o.contains("2x output of `type a.txt`") && o.contains("2x output of `type b.txt`"),
+        "{o}"
+    );
+}
+
+#[test]
+fn scan_reads_older_codex_logs() {
+    let t = text(60);
+    let old = json!({ "output": t, "metadata": { "exit_code": 0 } }).to_string();
+    let count = |all: u64, input: u64| {
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": {
+            "total_token_usage": { "total_tokens": all },
+            "last_token_usage": { "input_tokens": input, "output_tokens": 50 } } } })
+    };
+    let call = |id: &str| {
+        item(
+            json!({ "type": "function_call", "call_id": id, "name": "shell", "arguments": "{\"command\":[\"bash\",\"-lc\",\"cat a\"]}" }),
+        )
+    };
+    let result = |id: &str| item(json!({ "type": "function_call_output", "call_id": id, "output": old }));
+    let chat = vec![
+        json!({ "type": "session_meta", "payload": { "id": "a", "source": "cli" } }),
+        json!({ "type": "event_msg", "payload": { "type": "token_count", "info": null } }),
+        says("user", "go"),
+        call("o1"),
+        count(1050, 1000),
+        count(1050, 1000), // the same count comes again
+        result("o1"),
+        call("o2"),
+        count(3150, 2050),
+        result("o2"),
+        says("assistant", "done"),
+        count(6350, 3150),
+    ];
+    let o = scan(&Chat::new("scan-old").dir, &[("old.jsonl", chat)]);
+    assert!(
+        o.contains("1 chats, 3 turns, 6.2K input tokens, 150 output tokens"),
+        "{o}"
+    );
+    assert!(
+        o.contains("(1 of 2 results)") && !o.contains("script tool"),
+        "{o}"
+    );
+    assert!(o.contains("2x output of `cat a`"), "{o}");
 }

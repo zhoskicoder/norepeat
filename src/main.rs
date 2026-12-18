@@ -8,8 +8,10 @@ use norepeat::scan::Report;
 const HELP: &str = "\
 norepeat: keeps Claude Code and Codex from paying twice for text they already have
 
-  norepeat scan [DIR] [--top N]   what cost the most in past chats, and what would have been saved
-                                  (DIR: a folder of session logs; default: ~/.claude/projects)
+  norepeat scan [DIR] [--top N]   what cost the most in past Claude Code chats, and what would
+                                  have been saved (DIR: a folder of session logs; default:
+                                  ~/.claude/projects)
+  norepeat scan --codex [DIR]     the same for Codex chats (default: ~/.codex/sessions)
   norepeat saved                  what the plugin has saved since it was installed
   norepeat hook                   run by Claude Code, with the event as JSON on standard input
   norepeat hook --codex           the same, run by Codex
@@ -71,10 +73,12 @@ fn run_hook(host: Host) {
 }
 
 fn scan(args: &[String]) -> ExitCode {
-    let (mut dir, mut top) = (None, 8);
+    let (mut dir, mut top, mut host) = (None, 8, Host::Claude);
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--top" {
+        if a == "--codex" {
+            host = Host::Codex;
+        } else if a == "--top" {
             let Some(n) = it.next().and_then(|n| n.parse().ok()) else {
                 eprintln!("norepeat: --top needs a number");
                 return ExitCode::from(2);
@@ -84,12 +88,15 @@ fn scan(args: &[String]) -> ExitCode {
             dir = Some(PathBuf::from(a));
         }
     }
-    let dir = dir.or_else(|| Some(hook::claude_dir()?.join("projects")));
+    let dir = dir.or_else(|| match host {
+        Host::Claude => Some(hook::claude_dir()?.join("projects")),
+        Host::Codex => Some(hook::codex_dir()?.join("sessions")),
+    });
     let Some(dir) = dir.filter(|d| d.is_dir()) else {
         eprintln!("norepeat: no folder of session logs there");
         return ExitCode::from(2);
     };
-    let r = Report::of(&dir);
+    let r = Report::of(&dir, host);
     if r.logs == 0 {
         eprintln!("norepeat: no session logs in {}", dir.display());
         return ExitCode::from(1);
