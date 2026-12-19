@@ -245,16 +245,39 @@ fn calls_side_by_side_do_not_lose_anything() {
     }
 }
 
+/// What `blendpeek syntax` prints.
+fn blender_page() -> String {
+    let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("blendpeek/src/syntax.txt");
+    fs::read_to_string(page)
+        .unwrap()
+        .replace('\r', "")
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn the_blender_skills_have_the_page_of_the_program() {
+    for skill in ["skills/blender/SKILL.md", "codex/skills/blender/SKILL.md"] {
+        let text = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(skill)).unwrap();
+        assert!(
+            text.replace('\r', "").contains(&blender_page()),
+            "copy blendpeek/src/syntax.txt into {skill}"
+        );
+    }
+}
+
 #[test]
 fn the_blender_tip_comes_once() {
     let c = Chat::new("blender");
     let run = |cmd: &str| c.tool("Bash", json!({ "command": cmd }), json!({ "stdout": "ok" }));
     assert_eq!(run("blendpeek build a.txt -o a.blend"), None);
     let tip = run("\"C:/x/blender.exe\" -b --python make.py").unwrap();
-    assert!(tip["additionalContext"]
-        .as_str()
-        .unwrap()
-        .contains("blendpeek build"));
+    let text = tip["additionalContext"].as_str().unwrap();
+    assert!(
+        text.contains("blendpeek build 'TEXT'") && text.contains(&blender_page()),
+        "{text}"
+    );
+    assert!(!text.contains("description:"), "{text}");
     assert!(tip.get("updatedToolOutput").is_none());
     assert_eq!(run("blender -b --python make.py"), None);
 
@@ -264,7 +287,7 @@ fn the_blender_tip_comes_once() {
     assert!(say("Make a tree in Blender").unwrap()["additionalContext"]
         .as_str()
         .unwrap()
-        .contains("blendpeek syntax"));
+        .contains(&blender_page()));
     assert_eq!(say("now make the blender tree taller"), None);
 }
 

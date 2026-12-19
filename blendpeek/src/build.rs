@@ -8,14 +8,18 @@ use serde_json::{json, Value};
 use crate::scene::Problem;
 
 const RUNTIME: &str = include_str!("build_runtime.py");
-/// The whole scene language on one page, for agents to read once.
+/// The scene language on one short page, for agents to read once.
 pub const SYNTAX: &str = include_str!("syntax.txt");
+/// What that page leaves out, with examples. It is a scene itself.
+pub const MORE: &str = include_str!("more.txt");
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// What to make from a plan.
 pub struct Job<'a> {
     pub plan: &'a Value,
+    /// The `.blend` that the plan changes; without it, a new one is made.
+    pub file: Option<&'a Path>,
     /// Folder that image and font paths in the text are relative to.
     pub base: &'a Path,
     /// `.blend`, `.glb` or `.gltf` files to write.
@@ -93,14 +97,62 @@ impl Drop for TempDir {
     }
 }
 
+/// What came out, as far as it can be checked without a picture.
+pub struct Built {
+    /// Things that were read differently than written, with their lines.
+    pub notes: Vec<Problem>,
+    pub shapes: Vec<Shape>,
+}
+
+/// A shape that was made, with all its copies.
+pub struct Shape {
+    pub names: Vec<String>,
+    /// Where it is and whether it is whole.
+    pub text: String,
+    pub materials: Vec<String>,
+}
+
+impl Shape {
+    pub fn line(&self) -> String {
+        format!("{}: {}", crate::fmt::name_range(&self.names), self.text)
+    }
+}
+
+/// `x -1..1, y -0.5..0.5, z 0..1; closed, 1 piece, 2 holes`.
+fn shape(s: &Value) -> Shape {
+    let n = |v: &Value| crate::fmt::num(v.as_f64().unwrap_or(0.0));
+    let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    let names: Vec<String> = list(&s["names"]);
+    let spans: Vec<String> =
+        (0..3).map(|i| format!("{} {}..{}", ["x", "y", "z"][i], n(&s["box"][0][i]), n(&s["box"][1][i]))).collect();
+    let mut t = spans.join(", ");
+    if names.len() > 1 {
+        t = format!("{} of {}x{}x{} within {t}", names.len(), n(&s["size"][0]), n(&s["size"][1]), n(&s["size"][2]));
+    }
+    if let Some(pieces) = s["pieces"].as_u64() {
+        let count = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        t.push_str(&match s["open_edges"].as_u64() {
+            Some(0) => format!("; closed, {}", count(pieces, "piece")),
+            n => format!("; NOT CLOSED ({}), {}", count(n.unwrap_or(0), "open edge"), count(pieces, "piece")),
+        });
+        for (key, word, end) in [("hollows", "hollow", "inside"), ("holes", "hole", "through")] {
+            if let Some(n) = s[key].as_i64().filter(|n| *n > 0) {
+                t.push_str(&format!(", {} {end}", count(n as u64, word)));
+            }
+        }
+    }
+    Shape { names, text: t, materials: list(&s["mats"]) }
+}
+
 /// Builds the files. Problems only Blender can find (an unknown modifier
 /// setting, a missing image) come back with their lines, and then no file is written.
-pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<(), Vec<Problem>>> {
+pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
     let dir = TempDir::new()?;
     let (script, input, output) = (dir.0.join("build.py"), dir.0.join("job.json"), dir.0.join("result.json"));
     let text = |p: &Path| p.to_string_lossy().into_owned();
     let data = json!({
         "plan": job.plan,
+        "file": job.file.map(text),
         "base": text(job.base),
         "outputs": job.outputs.iter().map(|p| text(p)).collect::<Vec<_>>(),
         "render": job.render.map(text),
@@ -135,18 +187,26 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<(), Vec<Problem>>> {
     if let Some(trace) = result["crash"].as_str() {
         return Err(format!("the build failed inside Blender:\n{}", trace.trim_end()).into());
     }
-    let mut problems: Vec<Problem> = result["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|e| Problem {
-            line: e["line"].as_u64().unwrap_or(0) as usize,
-            msg: e["msg"].as_str().unwrap_or("unknown problem").to_string(),
-        })
-        .collect();
-    problems.sort_by_key(|p| p.line);
-    problems.dedup();
-    Ok(if problems.is_empty() { Ok(()) } else { Err(problems) })
+    let listed = |key: &str| {
+        let mut v: Vec<Problem> = result[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| Problem {
+                line: e["line"].as_u64().unwrap_or(0) as usize,
+                msg: e["msg"].as_str().unwrap_or("unknown problem").to_string(),
+            })
+            .collect();
+        v.sort_by_key(|p| p.line);
+        v.dedup();
+        v
+    };
+    let problems = listed("errors");
+    if !problems.is_empty() {
+        return Ok(Err(problems));
+    }
+    let shapes = result["shapes"].as_array().into_iter().flatten().map(shape).collect();
+    Ok(Ok(Built { notes: listed("notes"), shapes }))
 }
 
 /// A Python script that builds the plan in an open Blender, for example through

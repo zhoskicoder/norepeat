@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::fmt::{num, q, vec3};
+use crate::build::Shape;
+use crate::fmt::{name_range, num, q, vec3};
 use crate::model::*;
 use crate::nodes::{self, TreeInfo};
 use crate::props;
@@ -230,9 +231,15 @@ pub fn facts(s: &Summary) -> Facts {
     }
     for a in &s.actions {
         let m = f.entry(format!("action {}", a.name)).or_default();
-        put_list(m, "channels", a.channels.clone());
-        put(m, "keys", a.keys.to_string());
-        put(m, "frames", a.frames.map(|[x, y]| format!("{}-{}", num(x), num(y))).unwrap_or_default());
+        // The keys of each channel say all of this, if there aren't too many.
+        if a.said.len() != a.fcurves {
+            put_list(m, "channels", a.channels.clone());
+            put(m, "keys", a.keys.to_string());
+            put(m, "frames", a.frames.map(|[x, y]| format!("{}-{}", num(x), num(y))).unwrap_or_default());
+        }
+        for (channel, keys) in &a.said {
+            put(m, channel, keys.clone());
+        }
         put_list(m, "users", a.users.clone());
     }
     for w in &s.worlds {
@@ -326,6 +333,122 @@ fn change_text(ch: &AttrChange) -> String {
         (Some(x), None) => format!("{} cleared (was {})", ch.attr, fact_text(x)),
         (None, None) => String::new(),
     }
+}
+
+/// What an edit changed, with what is the same for several objects said once.
+/// The shapes it made are described by where they are.
+pub fn brief(changes: &[Change], b: &Summary, shapes: &[Shape]) -> Vec<String> {
+    let list = |v: &[&String]| v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+    let short = |c: &AttrChange| -> String {
+        match (&c.before, &c.after) {
+            (Some(Fact::Many(x)), Some(Fact::Many(y))) => {
+                let gone: Vec<&String> = x.iter().filter(|i| !y.contains(i)).collect();
+                let new: Vec<&String> = y.iter().filter(|i| !x.contains(i)).collect();
+                match (gone.len(), new.len()) {
+                    (0, 0) => change_text(c),
+                    (0, _) => format!("+{}", list(&new)),
+                    (_, 0) => format!("-{}", list(&gone)),
+                    _ => format!("{} -> {}", list(&gone), list(&new)),
+                }
+            }
+            (None, Some(Fact::Many(y))) => format!("+{}", list(&y.iter().collect::<Vec<_>>())),
+            (Some(Fact::Many(x)), None) => format!("-{}", list(&x.iter().collect::<Vec<_>>())),
+            (Some(x), Some(y)) if c.attr == "type" => format!("{} -> {}", fact_text(x), fact_text(y)),
+            _ => change_text(c),
+        }
+    };
+    // Keys put it where it is at the current frame, whatever the file said.
+    let keyed = |c: &Change, a: &AttrChange| -> bool {
+        let path = match a.attr.as_str() {
+            "location" | "scale" => a.attr.as_str(),
+            "rotation" | "quaternion" | "axis angle" => "rotation",
+            _ => return false,
+        };
+        let ob = c.entity.strip_prefix("object ").and_then(|n| b.objects.iter().find(|o| o.key() == n));
+        ob.and_then(|o| o.action.as_ref()).is_some_and(|n| {
+            b.actions.iter().filter(|x| x.name == *n).flat_map(|x| &x.channels).any(|ch| ch.starts_with(path))
+        })
+    };
+    // How far something moved, as text.
+    let moved = |a: &AttrChange| -> Option<String> {
+        if a.attr != "location" {
+            return None;
+        }
+        // What is at 0 0 0 has no fact about it.
+        let place = |f: &Option<Fact>| -> Option<Vec<f64>> {
+            let t = f.as_ref().map_or("0, 0, 0".to_string(), fact_text);
+            t.trim_matches(['(', ')']).split(", ").map(|n| n.parse().ok()).collect()
+        };
+        let (x, y) = (place(&a.before)?, place(&a.after)?);
+        let by: Vec<f64> = x.iter().zip(&y).map(|(x, y)| y - x).collect();
+        (by.len() == 3).then(|| vec3(&by))
+    };
+    let mut together: BTreeMap<String, usize> = BTreeMap::new();
+    for c in changes.iter().filter(|c| c.op == "~" && c.entity.starts_with("object ")) {
+        for a in c.changes.iter().filter(|a| !keyed(c, a)) {
+            *together.entry(moved(a).unwrap_or_default()).or_default() += 1;
+        }
+    }
+    let short = |a: &AttrChange| match moved(a) {
+        Some(by) if together.get(&by).is_some_and(|n| *n > 2) => format!("moved by {by}"),
+        _ => short(a),
+    };
+    let mut out: Vec<(&str, String, Vec<String>)> = Vec::new();
+    let mut add = |op: &'static str, text: String, name: String| match out.iter_mut().find(|l| l.0 == op && l.1 == text)
+    {
+        Some(l) => l.2.push(name),
+        None => out.push((op, text, vec![name])),
+    };
+    for s in shapes {
+        let mats = if s.materials.is_empty() { String::new() } else { format!(" | {}", s.materials.join(", ")) };
+        let new = s.names.iter().all(|n| changes.iter().any(|c| c.op == "+" && c.entity == format!("object {n}")));
+        for n in &s.names {
+            add(if new { "+" } else { "=" }, format!("{}{mats}", s.text), n.clone());
+        }
+    }
+    for c in changes {
+        let name = c.entity.strip_prefix("object ");
+        match (c.op, name) {
+            // Where the objects are is said with the objects.
+            ("~", None) if c.entity.starts_with("collection ") || c.entity == "file" => {}
+            // Blender's own, which come and go.
+            (_, None) if ["image Render Result", "image Viewer Node"].contains(&c.entity.as_str()) => {}
+            ("+", Some(n)) if shapes.iter().any(|s| s.names.iter().any(|m| m == n)) => {}
+            ("+", Some(n)) => {
+                let ob = b.objects.iter().find(|o| o.key() == n).map(object_line).unwrap_or_default();
+                add("+", ob.split_once(": ").map_or(String::new(), |l| l.1.to_string()), n.to_string());
+            }
+            ("-", Some(n)) => add("-", String::new(), n.to_string()),
+            ("~", _) => {
+                // Its shape line says where it is and what it is made of.
+                const SAID: &[&str] = &["type", "dimensions", "location", "rotation", "scale", "materials"];
+                let shown = name.is_some_and(|n| shapes.iter().any(|s| s.names.iter().any(|m| m == n)));
+                // On Windows, Blender turns the slashes of paths around when it opens a file.
+                let slashes = |f: &Option<Fact>| f.as_ref().map(|f| fact_text(f).replace('\\', "/"));
+                let told = |a: &&AttrChange| {
+                    (!shown || !SAID.contains(&a.attr.as_str()))
+                        && !keyed(c, a)
+                        && slashes(&a.before) != slashes(&a.after)
+                };
+                let text: Vec<String> = c.changes.iter().filter(told).map(&short).collect();
+                if !text.is_empty() {
+                    add("~", text.join("; "), name.unwrap_or(&c.entity).to_string());
+                }
+            }
+            (op, _) => add(if op == "+" { "+" } else { "-" }, String::new(), c.entity.clone()),
+        }
+    }
+    let sign = |op: &str| if op == "~" || op == "=" { String::new() } else { format!("{op} ") };
+    out.into_iter()
+        .map(|(op, text, names)| {
+            let names = name_range(&names);
+            if text.is_empty() {
+                format!("{}{names}", sign(op))
+            } else {
+                format!("{}{names}: {text}", sign(op))
+            }
+        })
+        .collect()
 }
 
 pub fn render(changes: &[Change], a: &Summary, b: &Summary) -> String {

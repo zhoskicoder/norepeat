@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,6 +23,7 @@ Examples:
   blendpeek check scene.blend                     missing files and common mistakes
   blendpeek deps scene.blend --missing            external files that are not found
   blendpeek build room.txt -o room.blend          make a .blend from a short description
+  blendpeek edit room.blend changes.txt           change a .blend with the same kind of text
   blendpeek syntax                                how to write that description
 
 Datablocks are named `type:name` (object:Cube, material:Rock, nodegroup:Scatter),
@@ -58,10 +60,9 @@ impl Output {
     }
 }
 
+/// What `build` and `edit` can write.
 #[derive(Args)]
-struct BuildArgs {
-    /// The scene text, or - to read it from standard input.
-    file: PathBuf,
+struct MakeArgs {
     /// File to write: .blend, .glb or .gltf. Can be given more than once.
     #[arg(long, short)]
     output: Vec<PathBuf>,
@@ -80,6 +81,22 @@ struct BuildArgs {
     /// Replace files that already exist.
     #[arg(long, short)]
     force: bool,
+    /// Try the text that just failed again, with these lines corrected: '27: Lamp: cube 1'. - reads them from
+    /// standard input.
+    #[arg(long, value_name = "LINES", num_args = 0..=1, default_missing_value = "")]
+    fix: Option<String>,
+    /// Blender program to use (default: $BLENDER, then PATH, then the usual install folders).
+    #[arg(long, value_name = "PATH")]
+    blender: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    /// The scene: the text itself, a file with it, or - for standard input.
+    #[arg(allow_hyphen_values = true, required_unless_present = "fix")]
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    make: MakeArgs,
     /// Print the summary of the new .blend.
     #[arg(long)]
     summary: bool,
@@ -89,16 +106,25 @@ struct BuildArgs {
     /// Write a Python script that adds the scene to an open Blender, instead of running Blender.
     #[arg(long, value_name = "PY")]
     script: Option<PathBuf>,
-    /// Blender program to use (default: $BLENDER, then PATH, then the usual install folders).
-    #[arg(long, value_name = "PATH")]
-    blender: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct EditArgs {
+    /// The .blend file to change. Blender keeps the old version next to it as .blend1.
+    file: PathBuf,
+    /// The changes: the text itself, a file with it, or - for standard input (the default).
+    #[arg(allow_hyphen_values = true)]
+    text: Option<OsString>,
+    /// With -o, the file itself stays as it is.
+    #[command(flatten)]
+    make: MakeArgs,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Scenes, collections, objects, materials, node groups, images, ... (default)
     Summary {
-        /// One or more .blend files.
+        /// One or more .blend files; after them, names to see only those objects: 'Chair_*', 'Kitchen/*', Table.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// No limits or collapsing; include full node graphs.
@@ -191,8 +217,14 @@ enum Cmd {
     },
     /// Build a .blend (or .glb) from a short text description. Needs Blender installed.
     Build(BuildArgs),
-    /// The description language used by `build`, on one page.
-    Syntax,
+    /// Change a .blend with the same kind of text: lines about what is in it, and new ones. Needs Blender installed.
+    Edit(EditArgs),
+    /// How to write the text for `build` and `edit`, on one short page.
+    Syntax {
+        /// Print the second page instead: random copies, keys, constraints, node trees and more.
+        #[arg(value_parser = ["more"])]
+        page: Option<String>,
+    },
     /// SDNA struct definitions stored in the file (for debugging and `show`).
     Dna {
         /// The .blend file.
@@ -206,7 +238,7 @@ enum Cmd {
 }
 
 const SUBCOMMANDS: &[&str] =
-    &["summary", "nodes", "show", "deps", "diff", "check", "ids", "build", "syntax", "dna", "blocks", "help"];
+    &["summary", "nodes", "show", "deps", "diff", "check", "ids", "build", "edit", "syntax", "dna", "blocks", "help"];
 
 fn main() -> ExitCode {
     // `blendpeek file.blend` means `blendpeek summary file.blend`.
@@ -265,12 +297,26 @@ fn run(cmd: Cmd) -> Res<ExitCode> {
             let out = out.normalized();
             let mut texts = Vec::new();
             let mut sums = Vec::new();
-            for p in &files {
+            let is_file = |p: &PathBuf| p.exists() || ext(p).starts_with("blend");
+            let names = files.iter().skip(1).filter(|p| !is_file(p)).map(|p| p.to_string_lossy().into_owned());
+            let names: Vec<String> = names.collect();
+            let mut nothing = false;
+            for p in files.iter().enumerate().filter(|(i, p)| *i == 0 || is_file(p)).map(|(_, p)| p) {
                 let f = open(p)?;
-                let s = summarize(&f, !no_file_check);
+                let mut s = summarize(&f, !no_file_check);
+                if !names.is_empty() {
+                    let opts = TextOpts { full, max_objects };
+                    let some = only(&mut s, &names, &opts);
+                    texts.push(some.unwrap_or_else(|| {
+                        // The names that are there are what helps then.
+                        nothing = true;
+                        eprintln!("This is the whole file:");
+                        text::render(&s, &opts)
+                    }));
+                }
                 if out.json {
                     sums.push(s);
-                } else {
+                } else if names.is_empty() {
                     texts.push(text::render(&s, &TextOpts { full, max_objects }));
                 }
             }
@@ -283,7 +329,7 @@ fn run(cmd: Cmd) -> Res<ExitCode> {
             } else {
                 emit(texts.join("\n").trim_end())?;
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if nothing { ExitCode::from(1) } else { ExitCode::SUCCESS })
         }
         Cmd::Nodes { file, tree, all, out } => nodes_cmd(&file, &tree, all, &out.normalized()),
         Cmd::Show { file, id, fields, depth, all, out } => {
@@ -454,9 +500,16 @@ fn run(cmd: Cmd) -> Res<ExitCode> {
             emit(&lines.join("\n"))?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Build(args) => build_cmd(&args),
-        Cmd::Syntax => {
-            emit(build::SYNTAX)?;
+        Cmd::Build(a) => build_cmd(&a),
+        Cmd::Edit(args) => edit_cmd(&args),
+        Cmd::Syntax { page } => {
+            match page {
+                Some(_) => emit(build::MORE)?,
+                None => emit(&format!(
+                    "{}\nMore, such as constraints and node trees: blendpeek syntax more",
+                    build::SYNTAX
+                ))?,
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Dna { file, r#struct } => {
@@ -592,104 +645,417 @@ fn nodes_cmd(file: &Path, query: &str, all: bool, out: &Output) -> Res<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
-fn build_cmd(a: &BuildArgs) -> Res<ExitCode> {
-    if a.output.is_empty() && a.render.is_none() && a.script.is_none() {
-        return Err("nothing to write; add -o scene.blend".into());
-    }
-    let ext = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if let Some(p) = a.output.iter().find(|p| !["blend", "glb", "gltf"].contains(&ext(p).as_str())) {
-        return Err(format!("can't write {}; use .blend, .glb or .gltf", p.display()).into());
-    }
-    if let Some(p) = a.render.iter().find(|p| ext(p) != "png") {
-        return Err(format!("can't render to {}; use .png", p.display()).into());
-    }
-    let render_size = match &a.render_size {
-        None => None,
-        Some(s) => {
-            let size = s.split_once('x').and_then(|(w, h)| Some([w.parse::<u32>().ok()?, h.parse::<u32>().ok()?]));
-            Some(
-                size.filter(|s| s.iter().all(|v| (4..=16384).contains(v)))
-                    .ok_or("--render-size needs WxH, like 640x360")?,
-            )
+/// Keeps the objects and materials with these names, or like these patterns, and returns their lines.
+/// None if there is nothing like that. What isn't there is said beside the output.
+fn only(s: &mut Summary, names: &[String], opts: &TextOpts) -> Option<String> {
+    let (mut objects, mut materials) = (Vec::new(), Vec::new());
+    for n in names {
+        match scene::find_objects(s, n) {
+            Ok(found) => objects.extend(found),
+            // Not an object: perhaps a material.
+            Err(e) => {
+                let before = materials.len();
+                materials.extend(s.materials.iter().map(|m| m.name.clone()).filter(|m| scene::fits(n, m)));
+                if materials.len() == before {
+                    eprintln!("blendpeek: {e}");
+                }
+            }
         }
-    };
-    let stdin = a.file.as_os_str() == "-";
-    let source = if stdin { "stdin".to_string() } else { a.file.display().to_string() };
+    }
+    if objects.is_empty() && materials.is_empty() {
+        return None;
+    }
+    let place: std::collections::HashMap<String, usize> =
+        objects.into_iter().rev().enumerate().map(|(i, n)| (n, i)).collect();
+    s.objects.retain(|o| o.linked_from.is_none() && place.contains_key(&o.name));
+    // In the order they were asked for.
+    s.objects.sort_by_key(|o| std::cmp::Reverse(place[&o.name]));
+    s.materials.retain(|m| materials.contains(&m.name));
+    Some(text::lines(&s.objects.iter().collect::<Vec<_>>(), &s.materials.iter().collect::<Vec<_>>(), opts))
+}
+
+fn ext(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The text of a file or of standard input, with the name to call it by.
+/// A short text can also be the argument itself: `blendpeek edit a.blend 'Table: at 0 0 1'`.
+fn read_text(p: &Path) -> Res<(String, String)> {
+    if let Some(t) = p.to_str().filter(|t| is_text(t) && !p.exists()) {
+        return Ok((t.to_string(), "the text".to_string()));
+    }
+    let stdin = p.as_os_str() == "-";
+    let source = if stdin { "stdin".to_string() } else { p.display().to_string() };
     let raw = if stdin {
         let mut b = Vec::new();
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)?;
         b
     } else {
-        std::fs::read(&a.file).map_err(|e| format!("{source}: {e}"))?
+        std::fs::read(p).map_err(|e| format!("{source}: {e}"))?
     };
-    let src = scene::decode(&raw).ok_or_else(|| format!("{source} is not UTF-8 text"))?;
-    let report = |problems: &[scene::Problem]| {
-        // One mistake can cause many; the first ones are the ones to fix.
-        const MAX: usize = 20;
-        for p in problems.iter().take(MAX) {
-            eprintln!("line {}: {}", p.line, p.msg);
-        }
-        if problems.len() > MAX {
-            eprintln!("+{} more", problems.len() - MAX);
-        }
-        eprintln!("blendpeek: {} in {source}; nothing was written", plural(problems.len(), "problem"));
-        Ok(ExitCode::from(2))
-    };
-    let plan = match scene::parse(&src) {
-        Ok(p) => p,
-        Err(problems) => return report(&problems),
-    };
-    if let Some(name) = &a.render_camera {
-        let cams: Vec<&str> = plan["objects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| o["kind"] == "camera")
-            .flat_map(|o| o["copies"].as_array().into_iter().flatten())
-            .filter_map(|c| c["name"].as_str())
-            .collect();
-        if !cams.contains(&name.as_str()) {
-            let have = if cams.is_empty() { "it has none".into() } else { format!("it has {}", cams.join(", ")) };
-            return Err(format!("no camera '{name}' in {source}; {have}").into());
-        }
-    }
-    let outputs = a.output.iter().map(|p| build::absolute(p)).collect::<Result<Vec<_>, _>>()?;
-    let render = a.render.as_deref().map(build::absolute).transpose()?;
-    for p in outputs.iter().chain(&render).chain(&a.script) {
-        if p.exists() && !a.force {
-            return Err(format!("{} already exists; add --force to replace it", p.display()).into());
-        }
-        if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty() && !d.is_dir()) {
-            return Err(format!("no folder {}", d.display()).into());
-        }
-    }
-    // Paths in the text are relative to the text, or to where the command runs.
-    let base = match a.file.parent().filter(|_| !stdin) {
+    let text = scene::decode(&raw).ok_or_else(|| format!("{source} is not UTF-8 text"))?;
+    Ok((text, source))
+}
+
+/// Whether an argument is scene text rather than the name of a file with it.
+fn is_text(t: &str) -> bool {
+    t.contains([' ', '\n']) && !t.ends_with(".txt")
+}
+
+/// The folder that paths in the text are relative to: that of the text, or where the command runs.
+fn base_of(text: &Path) -> Res<PathBuf> {
+    let file = text.is_file();
+    Ok(match text.parent().filter(|_| file) {
         Some(d) if !d.as_os_str().is_empty() => build::absolute(d)?,
         _ => std::env::current_dir()?,
+    })
+}
+
+/// What to build or change.
+struct Text {
+    src: String,
+    source: String,
+    /// Not for a text in a file, which can be corrected there.
+    waiting: Option<Waiting>,
+}
+
+impl Text {
+    fn get(arg: Option<&Path>, fix: Option<&str>, waiting: Waiting) -> Res<Text> {
+        let own = |src: String, waiting: Waiting| Text { src, source: "the text".into(), waiting: Some(waiting) };
+        if let Some(lines) = fix {
+            if arg.is_some() {
+                return Err("--fix goes on with the text that failed, so leave out the new one".into());
+            }
+            let lines = if lines == "-" { read_text(Path::new("-"))?.0 } else { lines.to_string() };
+            return Ok(own(waiting.corrected(&lines)?, waiting));
+        }
+        let Some(arg) = arg else { return Ok(own(String::new(), waiting)) };
+        let (src, source) = read_text(arg)?;
+        // Whatever waited is out of date.
+        waiting.forget();
+        let given = arg.as_os_str() == "-" || !arg.exists();
+        Ok(Text { src, source, waiting: given.then_some(waiting) })
+    }
+
+    /// Reports how it went. A text that failed is kept.
+    fn finish(&self, result: Res<Result<(), Vec<scene::Problem>>>) -> Res<ExitCode> {
+        let problems = match result {
+            Ok(Ok(())) => {
+                if let Some(w) = &self.waiting {
+                    w.forget();
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(Err(problems)) => {
+                report(&problems, &self.source);
+                problems
+            }
+            Err(e) if is_broken_pipe(e.as_ref()) => return Err(e),
+            Err(e) => {
+                eprintln!("blendpeek: {e}");
+                Vec::new()
+            }
+        };
+        if let Some(w) = self.waiting.as_ref().filter(|_| !self.src.trim().is_empty()) {
+            w.keep(&self.src, &problems);
+        }
+        Ok(ExitCode::from(2))
+    }
+}
+
+/// A text that was part of the command and failed. It waits here, so that only its wrong lines have to be sent again.
+struct Waiting {
+    /// `build`, or `edit room.blend`.
+    command: String,
+    /// `-o room.blend`
+    target: String,
+    file: String,
+}
+
+impl Waiting {
+    fn new(command: String, m: &MakeArgs, about: Option<&Path>) -> Waiting {
+        use std::hash::{Hash, Hasher};
+        let first = m.output.first().map(|p| ("-o", p)).or(m.render.as_ref().map(|p| ("--render", p)));
+        let target = first.map(|(o, p)| format!("{o} {}", shown(p))).unwrap_or_default();
+        let mut h = std::hash::DefaultHasher::new();
+        command.split(' ').next().hash(&mut h);
+        about.or(first.map(|f| f.1.as_path())).map(build::absolute).and_then(Result::ok).hash(&mut h);
+        Waiting { command, target, file: format!("{:016x}.txt", h.finish()) }
+    }
+
+    /// Folders of this user only, the best first.
+    fn rooms() -> Vec<PathBuf> {
+        if cfg!(windows) {
+            return vec![std::env::temp_dir().join("blendpeek")];
+        }
+        let var = |n: &str| std::env::var_os(n).map(PathBuf::from).filter(|p| p.is_absolute());
+        let own = [var("XDG_RUNTIME_DIR"), var("TMPDIR"), var("XDG_CACHE_HOME"), var("HOME").map(|h| h.join(".cache"))];
+        let shared = |p: &PathBuf| [Path::new("/tmp"), Path::new("/var/tmp")].contains(&p.as_path());
+        own.into_iter().flatten().filter(|p| !shared(p)).map(|p| p.join("blendpeek")).collect()
+    }
+
+    fn forget(&self) {
+        for d in Waiting::rooms() {
+            let _ = std::fs::remove_file(d.join(&self.file));
+        }
+    }
+
+    /// The text that waits, with these lines corrected.
+    fn corrected(&self, lines: &str) -> Res<String> {
+        let found = Waiting::rooms().into_iter().find_map(|d| std::fs::read_to_string(d.join(&self.file)).ok());
+        let text = found.ok_or("--fix corrects a text that just failed for the same file, and there is none")?;
+        Ok(correct(&text, lines)?)
+    }
+
+    /// Puts the text aside and says how to go on.
+    fn keep(&self, text: &str, problems: &[scene::Problem]) {
+        self.forget();
+        let put =
+            |d: PathBuf| std::fs::create_dir_all(&d).and_then(|()| std::fs::write(d.join(&self.file), text)).is_ok();
+        if !Waiting::rooms().into_iter().any(put) {
+            return;
+        }
+        let mut wrong: Vec<usize> = problems.iter().map(|p| p.line).filter(|n| *n > 0).collect();
+        wrong.dedup();
+        let sample = |n: &usize| {
+            let line = text.lines().nth(n - 1).unwrap_or("").trim();
+            let name = line.split_once(':').map(|(n, _)| n).filter(|n| n.len() < 40 && !n.contains('\''));
+            format!("{n}: {}...", name.map(|n| format!("{n}: ")).unwrap_or_default())
+        };
+        let lines = wrong.iter().take(3).map(sample).collect::<Vec<_>>().join("\n");
+        let (what, fix) = match wrong.len() {
+            0 => ("The text is kept; to use it again", "--fix".to_string()),
+            1 => ("The text is kept; to send only the corrected line", format!("--fix '{lines}'")),
+            _ => ("The text is kept; to send only the corrected lines", format!("--fix '{lines}'")),
+        };
+        let command = [self.command.as_str(), &fix, &self.target].join(" ");
+        eprintln!("{what}: blendpeek {} (and the other options as before)", command.trim_end());
+    }
+}
+
+/// A path as it can stand in a command.
+fn shown(p: &Path) -> String {
+    let s = p.display().to_string();
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s
+    }
+}
+
+/// Puts corrected lines in place of those with their numbers, like `27: Lamp: cube 1`. Lines without a number go after
+/// the one before them, and a number alone takes its line out.
+fn correct(text: &str, lines: &str) -> Result<String, String> {
+    let mut out: Vec<String> = text.lines().map(str::to_string).collect();
+    let (mut last, count) = (None, out.len());
+    for l in lines.lines() {
+        let numbered = l.split_once(':').and_then(|(n, rest)| {
+            let n = n.trim();
+            Some((n.strip_prefix("line ").unwrap_or(n).parse::<usize>().ok()?, rest))
+        });
+        match (numbered, last) {
+            (Some((n, rest)), _) => {
+                if n == 0 || n > count {
+                    return Err(format!("there is no line {n}; the text has {count}"));
+                }
+                // As far in as before, unless it says how far.
+                let old = &out[n - 1];
+                let space = &old[..old.len() - old.trim_start().len()];
+                let rest = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+                out[n - 1] = if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                    rest.to_string()
+                } else {
+                    format!("{space}{rest}")
+                };
+                last = Some(n - 1);
+            }
+            (None, Some(i)) => out[i] = format!("{}\n{l}", out[i]),
+            (None, None) if l.trim().is_empty() => {}
+            (None, None) => return Err("a corrected line starts with its number, like --fix '27: Lamp: cube 1'".into()),
+        }
+    }
+    Ok(out.join("\n") + "\n")
+}
+
+fn report(problems: &[scene::Problem], source: &str) {
+    // One mistake can cause many; the first ones are the ones to fix.
+    const MAX: usize = 20;
+    for p in problems.iter().take(MAX) {
+        match p.line {
+            0 => eprintln!("{}", p.msg),
+            n => eprintln!("line {n}: {}", p.msg),
+        }
+    }
+    if problems.len() > MAX {
+        eprintln!("+{} more", problems.len() - MAX);
+    }
+    eprintln!("blendpeek: {} in {source}; nothing was written", plural(problems.len(), "problem"));
+}
+
+/// Whether blendpeek rendered this picture. A new one may take its place without asking.
+fn our_render(p: &Path) -> bool {
+    const NOTE: &[u8] = b"tEXtNote\0blendpeek";
+    let mut head = Vec::new();
+    let read = std::fs::File::open(p).and_then(|f| f.take(1 << 16).read_to_end(&mut head));
+    read.is_ok() && head.starts_with(b"\x89PNG") && head.windows(NOTE.len()).any(|w| w == NOTE)
+}
+
+impl MakeArgs {
+    fn render_size(&self) -> Res<Option<[u32; 2]>> {
+        let Some(s) = &self.render_size else { return Ok(None) };
+        let size = s.split_once('x').and_then(|(w, h)| Some([w.parse::<u32>().ok()?, h.parse::<u32>().ok()?]));
+        let size = size.filter(|s| s.iter().all(|v| (4..=16384).contains(v)));
+        Ok(Some(size.ok_or("--render-size needs WxH, like 640x360")?))
+    }
+
+    /// Checks the names of the files to write, before any work is done.
+    fn check_names(&self) -> Res<()> {
+        if let Some(p) = self.output.iter().find(|p| !["blend", "glb", "gltf"].contains(&ext(p).as_str())) {
+            return Err(format!("can't write {}; use .blend, .glb or .gltf", p.display()).into());
+        }
+        if let Some(p) = self.render.iter().find(|p| ext(p) != "png") {
+            return Err(format!("can't render to {}; use .png", p.display()).into());
+        }
+        Ok(())
+    }
+
+    /// Full paths of the files and the picture to write, if nothing is in the way.
+    fn targets(&self, also: Option<&Path>) -> Res<(Vec<PathBuf>, Option<PathBuf>)> {
+        let outputs = self.output.iter().map(|p| build::absolute(p)).collect::<Result<Vec<_>, _>>()?;
+        let render = self.render.as_deref().map(build::absolute).transpose()?;
+        for p in outputs.iter().chain(&render).map(PathBuf::as_path).chain(also) {
+            if p.exists() && !self.force && !(Some(p) == render.as_deref() && our_render(p)) {
+                return Err(format!("{} already exists; add --force to replace it", p.display()).into());
+            }
+            if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty() && !d.is_dir()) {
+                return Err(format!("no folder {}", d.display()).into());
+            }
+        }
+        Ok((outputs, render))
+    }
+
+    fn check_camera(&self, cameras: &[&str], source: &str) -> Res<()> {
+        let Some(name) = self.render_camera.as_deref().filter(|n| !cameras.contains(n)) else { return Ok(()) };
+        let have = if cameras.is_empty() { "it has none".into() } else { format!("it has {}", cameras.join(", ")) };
+        Err(format!("no camera '{name}' in {source}; {have}").into())
+    }
+}
+
+/// Names of the cameras that a plan makes.
+fn new_cameras(plan: &serde_json::Value) -> Vec<&str> {
+    let objects = plan["objects"].as_array().into_iter().flatten().filter(|o| o["kind"] == "camera");
+    objects.flat_map(|o| o["copies"].as_array().into_iter().flatten()).filter_map(|c| c["name"].as_str()).collect()
+}
+
+fn print_built(built: &build::Built, render: Option<&Path>) -> Res<()> {
+    // With many objects a picture says more.
+    let (many, count) = (if render.is_some() { 8 } else { 20 }, built.shapes.len());
+    if count > 0 && (count <= many || render.is_none()) {
+        emit(&built.shapes.iter().take(many).map(build::Shape::line).collect::<Vec<_>>().join("\n"))?;
+        if count > many {
+            emit(&format!("+{} more", count - many))?;
+        }
+    }
+    if let Some(p) = render {
+        emit(&format!("rendered {}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// Problems worth telling; a scene without a camera is fine when it is an asset, not a picture.
+fn warnings(s: &Summary) -> Vec<check::Issue> {
+    // A part that got no color in the text is no surprise.
+    let expected = ["no active camera", "has an empty material slot"];
+    let wanted = |i: &check::Issue| i.severity != Severity::Info && !expected.iter().any(|e| i.message.starts_with(e));
+    check::check(s).into_iter().filter(wanted).collect()
+}
+
+/// Problems that an edit brought: not those that were there, nor those a copy has from its original.
+fn new_warnings(before: &Summary, after: &Summary) -> Vec<String> {
+    // The numbers in a message may be different now, and the slashes in paths.
+    let what = |i: &check::Issue| i.message.split('(').next().unwrap_or("").replace('\\', "/");
+    let mesh = |s: &Summary, i: &check::Issue| {
+        let name = i.subject.strip_prefix("object:")?;
+        s.objects.iter().find(|o| o.name == name)?.data.clone()
     };
+    let known: Vec<_> = warnings(before).iter().map(|i| (what(i), i.subject.clone(), mesh(before, i))).collect();
+    let old = |i: &check::Issue| {
+        let data = mesh(after, i);
+        known.iter().any(|k| k.0 == what(i) && (k.1 == i.subject || data.is_some() && k.2 == data))
+    };
+    grouped(warnings(after).into_iter().filter(|i| !old(i)).collect())
+}
+
+/// The same for several objects is one line, without the numbers.
+fn grouped(issues: Vec<check::Issue>) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<check::Issue>)> = Vec::new();
+    for i in issues {
+        let text = match i.message.split_once(" (").and_then(|(a, b)| Some((a, b.split_once(')')?.1))) {
+            Some((a, b)) => format!("{a}{b}"),
+            None => i.message.clone(),
+        };
+        match groups.iter_mut().find(|g| g.0 == text && g.1[0].subject.starts_with("object:")) {
+            Some(g) if i.subject.starts_with("object:") => g.1.push(i),
+            _ => groups.push((text, vec![i])),
+        }
+    }
+    let name = |i: &check::Issue| i.subject.trim_start_matches("object:").to_string();
+    let line = |(text, list): &(String, Vec<check::Issue>)| match &list[..] {
+        [one] => check::line(one),
+        list => format!("warning {}: {text}", blendpeek::fmt::name_range(&list.iter().map(name).collect::<Vec<_>>())),
+    };
+    groups.iter().map(line).collect()
+}
+
+fn build_cmd(a: &BuildArgs) -> Res<ExitCode> {
+    let m = &a.make;
+    if m.output.is_empty() && m.render.is_none() && a.script.is_none() {
+        return Err("nothing to write; add -o scene.blend".into());
+    }
+    m.check_names()?;
+    let text = Text::get(a.file.as_deref(), m.fix.as_deref(), Waiting::new("build".into(), m, None))?;
+    text.finish(build_text(a, &text))
+}
+
+type Tried = Res<Result<(), Vec<scene::Problem>>>;
+
+fn build_text(a: &BuildArgs, text: &Text) -> Tried {
+    let m = &a.make;
+    let render_size = m.render_size()?;
+    let plan = match scene::parse(&text.src) {
+        Ok(p) => p,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    m.check_camera(&new_cameras(&plan), &text.source)?;
+    let (outputs, render) = m.targets(a.script.as_deref())?;
+    let base = base_of(a.file.as_deref().unwrap_or(Path::new("-")))?;
     if let Some(p) = &a.script {
         std::fs::write(p, build::script(&plan, &base)?)?;
         emit(&format!("wrote {}; run it in Blender with exec(open(path).read())", p.display()))?;
     }
     if outputs.is_empty() && render.is_none() {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(Ok(()));
     }
-    let blender = build::find_blender(a.blender.as_deref())?;
+    let blender = build::find_blender(m.blender.as_deref())?;
     let job = build::Job {
         plan: &plan,
+        file: None,
         base: &base,
         outputs: &outputs,
         render: render.as_deref(),
         render_size,
-        render_frame: a.render_frame,
-        render_camera: a.render_camera.as_deref(),
+        render_frame: m.render_frame,
+        render_camera: m.render_camera.as_deref(),
         compress: a.compress,
     };
-    if let Err(problems) = build::run(&blender, &job)? {
-        return report(&problems);
+    let built = match build::run(&blender, &job)? {
+        Ok(b) => b,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    for n in &built.notes {
+        emit(&format!("note, line {}: {}", n.line, n.msg))?;
     }
-    for (shown, p) in a.output.iter().zip(&outputs) {
+    for (shown, p) in m.output.iter().zip(&outputs) {
         if !p.is_file() {
             return Err(format!("Blender did not write {}", shown.display()).into());
         }
@@ -700,19 +1066,115 @@ fn build_cmd(a: &BuildArgs) -> Res<ExitCode> {
         // Read the result back: what was saved, not what was asked for.
         let s = summarize(&open(p)?, true);
         emit(&format!("built {}: {}", shown.display(), text::counts_line(&s.file)))?;
-        // A scene without a camera is fine when it is an asset, not a picture.
-        let wanted = |i: &&check::Issue| i.severity != Severity::Info && !i.message.starts_with("no active camera");
-        for i in check::check(&s).iter().filter(wanted) {
-            emit(&check::line(i))?;
+        for w in grouped(warnings(&s)) {
+            emit(&w)?;
         }
         if a.summary {
             emit(&text::render(&s, &TextOpts::default()))?;
         }
     }
-    if let Some(p) = &a.render {
+    print_built(&built, m.render.as_deref())?;
+    Ok(Ok(()))
+}
+
+fn edit_cmd(a: &EditArgs) -> Res<ExitCode> {
+    let m = &a.make;
+    m.check_names()?;
+    let arg = a.text.as_ref().map(PathBuf::from);
+    // Only a picture of the file as it is needs no text.
+    let none = match &arg {
+        Some(t) => t.as_os_str().is_empty(),
+        None => m.fix.is_some() || std::io::stdin().is_terminal(),
+    };
+    let arg = (!none).then(|| arg.unwrap_or_else(|| "-".into()));
+    let waiting = Waiting::new(format!("edit {}", shown(&a.file)), m, Some(&a.file));
+    let text = Text::get(arg.as_deref(), m.fix.as_deref(), waiting)?;
+    text.finish(edit_text(a, &text, arg.as_deref()))
+}
+
+fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
+    let m = &a.make;
+    let render_size = m.render_size()?;
+    let before = summarize(&open(&a.file)?, true);
+    let plan = match scene::parse_edit(&text.src, scene::Existing::of(&before)) {
+        Ok(p) => p,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    let empty = text.src.trim().is_empty();
+    if empty && m.output.is_empty() && m.render.is_none() {
+        return Err("no changes; write them after the file, like blendpeek edit a.blend 'Table: at 0 0 1'".into());
+    }
+    let mut cameras = new_cameras(&plan);
+    cameras.extend(before.objects.iter().filter(|o| o.kind == "camera").map(|o| o.name.as_str()));
+    m.check_camera(&cameras, &a.file.display().to_string())?;
+    let (mut outputs, render) = m.targets(None)?;
+    let mut shown: Vec<&Path> = m.output.iter().map(PathBuf::as_path).collect();
+    let file = build::absolute(&a.file)?;
+    if outputs.is_empty() && !empty {
+        outputs.push(file.clone());
+        shown.push(&a.file);
+    }
+    let blender = build::find_blender(m.blender.as_deref())?;
+    let base = base_of(arg.unwrap_or(Path::new("-")))?;
+    let job = build::Job {
+        plan: &plan,
+        file: Some(&file),
+        base: &base,
+        outputs: &outputs,
+        render: render.as_deref(),
+        render_size,
+        render_frame: m.render_frame,
+        render_camera: m.render_camera.as_deref(),
+        compress: before.file.compression != blendpeek::file::Compression::None,
+    };
+    let built = match build::run(&blender, &job)? {
+        Ok(b) => b,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    for n in &built.notes {
+        emit(&format!("note, line {}: {}", n.line, n.msg))?;
+    }
+    for (shown, p) in shown.into_iter().zip(&outputs) {
+        if !p.is_file() {
+            return Err(format!("Blender did not write {}", shown.display()).into());
+        }
+        if ext(p) != "blend" {
+            emit(&format!("wrote {}", shown.display()))?;
+            continue;
+        }
+        // What is different now, read back from the saved file.
+        let after = summarize(&open(p)?, true);
+        let lines = diff::brief(&diff::diff(&before, &after), &after, &built.shapes);
+        const MAX: usize = 40;
+        let what = if lines.is_empty() { "; nothing is different" } else { "" };
+        emit(&format!("saved {}{what}", shown.display()))?;
+        for l in lines.iter().take(MAX) {
+            emit(l)?;
+        }
+        if lines.len() > MAX {
+            emit(&format!("+{} more lines", lines.len() - MAX))?;
+        }
+        let through = after.scenes.iter().find(|s| s.active).and_then(|s| s.camera.as_deref());
+        if let (Some(new), Some(old)) = (new_cameras(&plan).first(), through) {
+            if !new_cameras(&plan).contains(&old) {
+                emit(&format!(
+                    "the scene still looks through {old}; to change that: scene camera {}",
+                    blendpeek::fmt::q(new)
+                ))?;
+            }
+        }
+        if before.file.blender != after.file.blender {
+            let (old, new) = (&before.file.blender, &after.file.blender);
+            emit(&format!("note: the file was from Blender {old} and is now from {new}"))?;
+        }
+        for w in new_warnings(&before, &after) {
+            emit(&w)?;
+        }
+    }
+    if let Some(p) = &m.render {
         emit(&format!("rendered {}", p.display()))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(Ok(()))
 }
 
 fn plural(n: usize, word: &str) -> String {

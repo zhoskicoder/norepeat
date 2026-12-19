@@ -26,7 +26,9 @@ Environment variables:
   NOREPEAT_SHRINK=off             leave large command output whole. Or change the limits, for
                                   example lines=200,chars=15000,head=60,tail=60,trouble=40
                                   (`scan` uses the same limits, to try them on past chats)
-  NOREPEAT_QUIET=1                no note when a chat grows by another 200K tokens";
+  NOREPEAT_QUIET=1                no note when a chat grows by another 200K tokens
+
+For Blender files there is the second program of this plugin: blendpeek --help";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,8 +73,8 @@ fn run_hook(host: Host) {
     if std::env::var_os("NOREPEAT_OFF").is_some_and(|v| !v.is_empty() && v != "0") {
         return;
     }
-    std::panic::set_hook(Box::new(|_| {}));
-    let out = std::panic::catch_unwind(move || {
+    std::panic::set_hook(Box::new(|_| std::process::exit(0)));
+    let answer = || {
         let mut s = Vec::new();
         std::io::stdin().read_to_end(&mut s).ok()?;
         hook::run(
@@ -80,8 +82,8 @@ fn run_hook(host: Host) {
             &hook::data_dir(host)?,
             host,
         )
-    });
-    if let Ok(Some(v)) = out {
+    };
+    if let Some(v) = answer() {
         println!("{v}");
     }
 }

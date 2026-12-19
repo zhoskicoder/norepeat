@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::bytes::Bytes;
+use crate::fmt::num;
 use crate::view::SRef;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -22,6 +23,9 @@ pub struct ActionInfo {
     pub slots: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<String>,
+    /// What the keys are, to see what is different in another file.
+    #[serde(skip)]
+    pub said: Vec<(String, String)>,
 }
 
 pub struct Curve {
@@ -29,11 +33,30 @@ pub struct Curve {
     pub index: i64,
     pub keys: usize,
     pub range: Option<[f64; 2]>,
+    /// Frames and values in a few words, like `1:0 120:360`.
+    pub said: String,
+    sum: f64,
+}
+
+/// A few keys as they are, many by their ends and their mean.
+fn said(points: &[[f64; 2]], path: &str) -> String {
+    let value = |v: f64| num(if path.ends_with("rotation_euler") { v.to_degrees() } else { v });
+    let key = |p: &[f64; 2]| format!("{}:{}", num(p[0]), value(p[1]));
+    match points {
+        [] => String::new(),
+        [first, .., last] if points.len() > 4 => {
+            let mean = points.iter().map(|p| p[1]).sum::<f64>() / points.len() as f64;
+            format!("{} .. {} ({} keys, mean {})", key(first), key(last), points.len(), value(mean))
+        }
+        _ => points.iter().map(key).collect::<Vec<_>>().join(" "),
+    }
 }
 
 pub fn fcurve(fc: SRef<'_>) -> Curve {
     let keys = fc.int("totvert").unwrap_or(0).max(0) as usize;
+    let path = fc.string("rna_path").unwrap_or_default();
     let mut range: Option<[f64; 2]> = None;
+    let mut points = Vec::new();
     if let Some(first) = fc.deref("bezt") {
         let size = first.def().size;
         if let Some((_, vec_off)) = first.field("vec") {
@@ -45,6 +68,7 @@ pub fn fcurve(fc: SRef<'_>) -> Curve {
             for i in 0..keys.min(raw.len() / size.max(1)) {
                 if let Some(frame) = b.f32(i * size + key_off) {
                     let fr = frame as f64;
+                    points.push([fr, b.f32(i * size + key_off + 4).unwrap_or(0.0) as f64]);
                     range = Some(match range {
                         None => [fr, fr],
                         Some([a, b]) => [a.min(fr), b.max(fr)],
@@ -53,7 +77,8 @@ pub fn fcurve(fc: SRef<'_>) -> Curve {
             }
         }
     }
-    Curve { path: fc.string("rna_path").unwrap_or_default(), index: fc.int("array_index").unwrap_or(0), keys, range }
+    let sum = points.iter().map(|p| p[0] + p[1]).sum();
+    Curve { said: said(&points, &path), path, index: fc.int("array_index").unwrap_or(0), keys, range, sum }
 }
 
 /// All F-curves of an action, whatever its storage generation. Layered actions
@@ -125,6 +150,15 @@ pub fn action_info(act: SRef<'_>) -> ActionInfo {
             Some([a, b]) => [a.min(r[0]), b.max(r[1])],
         })
     });
+    const MAX: usize = 24;
+    let said = if curves.len() > MAX {
+        vec![("sum of all keys".to_string(), num(curves.iter().map(|c| c.sum).sum()))]
+    } else {
+        curves
+            .iter()
+            .map(|c| (format!("{}{}", c.path, index_range(&BTreeSet::from([c.index]))), c.said.clone()))
+            .collect()
+    };
     let n = act.int("slot_array_num").unwrap_or(0).max(0) as usize;
     let slots =
         act.ptr_array("slot_array", n).into_iter().flatten().filter_map(|s| s.string("identifier|name")).collect();
@@ -136,6 +170,7 @@ pub fn action_info(act: SRef<'_>) -> ActionInfo {
         channels: condense(&curves),
         slots,
         users: Vec::new(),
+        said,
     }
 }
 
@@ -144,7 +179,7 @@ mod tests {
     use super::*;
 
     fn c(path: &str, index: i64) -> Curve {
-        Curve { path: path.into(), index, keys: 2, range: None }
+        Curve { path: path.into(), index, keys: 2, range: None, said: String::new(), sum: 0.0 }
     }
 
     #[test]

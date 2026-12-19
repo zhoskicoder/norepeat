@@ -1,2 +1,6 @@
 /target
-/blendpeek/target
+__pycache__/
+# Blender backups and temporary saves
+*.blend1
+*.blend2
+*.blend@

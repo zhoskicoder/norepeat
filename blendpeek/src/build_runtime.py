@@ -5,11 +5,14 @@ import json
 import math
 import os
 import re
+from collections import Counter
 
 import bmesh
 import bpy
 import numpy
-from mathutils import Euler, Matrix, Vector
+import mathutils.geometry
+from mathutils import Euler, Matrix, Vector, noise
+from mathutils.bvhtree import BVHTree
 
 
 class Fail(Exception):
@@ -208,10 +211,10 @@ def enum_type(cls, aliases, word):
     return (exact + named + [None])[0]
 
 
-def set_ref(owner, arg, preferred=None):
-    """`-> Name`: fills the first empty reference that can hold it."""
+def set_ref(owner, arg, full=False):
+    """`-> Name`: fills the first empty reference that can hold it, or else replaces one."""
     for p in props_of(owner):
-        if p.type != "POINTER" or getattr(owner, p.identifier) is not None:
+        if p.type != "POINTER" or getattr(owner, p.identifier) is not None and not full:
             continue
         group = POINTER_SETS.get(p.fixed_type.identifier)
         kinds = {"objects": "object", "collections": "collection", "node_groups": "nodegroup", "materials": "material", "images": "image"}
@@ -223,6 +226,8 @@ def set_ref(owner, arg, preferred=None):
                 owner.operand_type = "COLLECTION"
             setattr(owner, p.identifier, data)
             return data
+    if not full:
+        return set_ref(owner, arg, True)
     raise Fail("%s can't refer to '%s'" % (owner.bl_rna.name, arg["ref"]))
 
 
@@ -318,8 +323,35 @@ def set_group_input(mod, name, v):
     return False
 
 
-def add_modifier(ob, spec):
+def one_of(things, name, kind):
+    """What a line about an object in the file means: the thing with that name, or the only one of its kind."""
+    if name in things and kind in (None, things[name].type):
+        return things[name]
+    same = [m for m in things if kind is not None and m.type == kind]
+    if len(same) > 1:
+        names = ", ".join(m.name for m in same)
+        raise Fail("there are %d of them: %s; give the name, %s(%s, ...), or start with -%s to replace them all" % (len(same), names, same[1].name, name, name))
+    return same[0] if same else None
+
+
+def take_off(things, names, cls, aliases, what, by_pattern):
+    """`mods -Bevel`, `mods none`."""
+    for name in names:
+        kind = enum_type(cls, aliases, name)
+        hit = [m for m in things if name == "*" or m.name == name or m.type == kind]
+        if not hit and name != "*" and not by_pattern:
+            raise Fail("it has no %s '%s'%s" % (what, name, suggest(name, [m.name for m in things]) if len(things) else ""))
+        for m in hit:
+            things.remove(m)
+
+
+def add_modifier(ob, spec, old=False):
+    """Adds a modifier. With `old`, sets the one that is there, if there is one."""
     kind, args, name = enum_type(bpy.types.Modifier, MOD_TYPES, spec["type"]), list(spec["args"]), None
+    mod = None
+    if old and kind is None and spec["type"] in ob.modifiers:
+        mod = ob.modifiers[spec["type"]]
+        kind = mod.type
     if kind is None and args and len(args[0].get("words", [])) == 1 and is_word(args[0]["words"][0]):
         # `MyBevel(Bevel, width 0.1)`: the summary's way to show a custom name.
         kind, name = enum_type(bpy.types.Modifier, MOD_TYPES, args[0]["words"][0]["word"]), spec["type"]
@@ -327,20 +359,27 @@ def add_modifier(ob, spec):
     if kind is None:
         options = [e.name for e in bpy.types.Modifier.bl_rna.properties["type"].enum_items if not e.identifier.startswith("GREASE")]
         raise Fail("unknown modifier '%s'%s" % (spec["type"], suggest(spec["type"], options)))
-    mod = ob.modifiers.new(name or spec["type"], kind)
+    if old and mod is None:
+        mod = one_of(ob.modifiers, name or spec["type"], kind)
+    there = mod is not None
+    if not there:
+        try:
+            mod = ob.modifiers.new(name or spec["type"], kind)
+        except RuntimeError:
+            mod = None
     if mod is None:
-        raise Fail("a %s can't have a %s modifier" % (ob.type.lower(), spec["type"]))
-    if kind == "NODES" and args and "words" in args[0] and mod.node_group is None:
+        raise Fail("%s can't have a %s modifier" % (a_kind(ob), spec["type"]))
+    if kind == "NODES" and args and "words" in args[0]:
         # `GeometryNodes(Scatter, Density=20)`
         name = " ".join(str(plain(w)) for w in args[0]["words"])
         if name in bpy.data.node_groups:
             mod.node_group = bpy.data.node_groups[name]
             args = args[1:]
-        elif not any("ref" in a for a in args):
+        elif mod.node_group is None and not any("ref" in a for a in args):
             raise Fail("no node group named '%s'%s" % (name, suggest(name, [g.name for g in bpy.data.node_groups])))
     done = apply_args(mod, args, MOD_ALIASES.get(kind, {}))
     if kind == "SUBSURF" and "render_levels" not in done:
-        mod.render_levels = mod.levels
+        mod.render_levels = max(mod.levels, mod.render_levels) if there else mod.levels
     if kind == "ARRAY":
         if "constant_offset_displace" in done:
             mod.use_constant_offset = True
@@ -360,13 +399,13 @@ def add_modifier(ob, spec):
         raise Fail("GeometryNodes needs a node group: GeometryNodes(Name, Input=value)")
 
 
-def add_constraint(ob, spec):
+def add_constraint(ob, spec, old=False):
     kind = enum_type(bpy.types.Constraint, CON_TYPES, spec["type"])
     if kind is None:
         options = [e.name for e in bpy.types.Constraint.bl_rna.properties["type"].enum_items]
         raise Fail("unknown constraint '%s'%s" % (spec["type"], suggest(spec["type"], options)))
-    con = ob.constraints.new(kind)
-    apply_args(con, spec["args"], {})
+    con = one_of(ob.constraints, spec["type"], kind) if old else None
+    apply_args(con or ob.constraints.new(kind), spec["args"], {})
 
 
 # ------------------------------------------------------------ images and nodes
@@ -380,7 +419,19 @@ def load_image(name):
     path = name[2:] if name.startswith("//") else name
     path = os.path.normpath(os.path.join(BASE, os.path.expanduser(path)))
     if not os.path.isfile(path):
-        raise Fail("image file not found: %s" % path)
+        # Blender's own light images: `world image sunset`.
+        own = bpy.utils.system_resource("DATAFILES", path="studiolights/world")
+        lights = sorted(f[:-4] for f in os.listdir(own) if f.endswith(".exr")) if os.path.isdir(own) else []
+        light = name.removesuffix(".exr")
+        if light not in lights:
+            raise Fail("image file not found: %s%s" % (path, "" if os.path.dirname(name) else "; Blender's own are " + ", ".join(lights)))
+        # Put into the file: Blender's folder is somewhere else on the next computer.
+        im = bpy.data.images.get(light + ".exr")
+        if im is None:
+            im = bpy.data.images.load(os.path.join(own, light + ".exr"))
+            im.pack()
+            im.filepath_raw = "//" + light + ".exr"
+        return im
     return bpy.data.images.load(path, check_existing=True)
 
 
@@ -817,7 +868,8 @@ def arrange(tree):
 MATERIAL_ALIASES = {
     "color": "Base Color", "rough": "Roughness", "metal": "Metallic", "emission": "Emission Color",
     "transmission": "Transmission Weight", "coat": "Coat Weight", "sheen": "Sheen Weight",
-    "subsurface": "Subsurface Weight", "specular": "Specular IOR Level",
+    "subsurface": "Subsurface Weight", "specular": "Specular IOR Level", "glow": "Emission Color",
+    "emissive": "Emission Color", "strength": "Emission Strength", "opacity": "Alpha",
 }
 
 
@@ -827,70 +879,265 @@ def ensure_nodes(owner):
 
 
 GLOWING = set()  # materials written as `emission #fff 5`
+COLORED = set()  # glass and drinks, whose color may be one in depth
+
+
+def a_kind(ob):
+    """`a camera`, `an empty`."""
+    kind = ob.type.lower().replace("_", " ")
+    return ("an " if kind[0] in "aeiou" else "a ") + kind
+
+
+def unplug(tree, sock):
+    """A value that is written down has to show, also if something was connected there."""
+    for link in list(sock.links):
+        tree.links.remove(link)
 
 
 def make_material(spec):
-    mat = bpy.data.materials.new(spec["name"])
+    """Makes a material, or changes the one the file has."""
+    mat = bpy.data.materials.get(spec["name"])
+    new = mat is None
+    mat = mat or bpy.data.materials.new(spec["name"])
     ensure_nodes(mat)
     tree = mat.node_tree
+    look = spec.get("plain")  # the color and roughness of a ready-made one
     if spec["nodes"]:
-        if spec["inputs"]:
+        if spec["inputs"] and not look:
             raise Fail("give a material either settings or nodes, not both")
         fill_tree(tree, spec["nodes"], "ShaderNodeOutputMaterial")
-        return
-    bsdf = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+        if not look:
+            return
+        mat.diffuse_color, mat.roughness = look["color"]["color"], look["rough"]
+    bsdf = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    if bsdf is None:
+        raise Fail("'%s' has no Principled BSDF to set; write its nodes instead" % spec["name"])
+    glow, keys = None, {norm(key) for key, _ in spec["inputs"]}
+    if new and "transmission" in keys and not keys & {"color", "basecolor", "image", "texture"}:
+        bsdf.inputs["Base Color"].default_value = (1, 1, 1, 1)  # clear glass
     for key, vals in spec["inputs"]:
         if norm(key) in ("image", "texture"):
             tex = tree.nodes.new("ShaderNodeTexImage")
             tex.image = load_image(plain(vals[0]))
-            tex.location = (-300, 200)
+            tex.location = (bsdf.location.x - 310, bsdf.location.y - 100)
+            unplug(tree, bsdf.inputs["Base Color"])
             tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
             continue
         if not vals:
             raise Fail("'%s' needs a value" % key)
         sock = find_socket(bsdf.inputs, MATERIAL_ALIASES.get(norm(key), key), None, bsdf, "input")
-        set_socket(sock, vals[0])
-        if sock.name == "Emission Color":  # `emission #fff 5`
-            bsdf.inputs["Emission Strength"].default_value = plain(vals[1]) if len(vals) > 1 else 1.0
+        if sock.name == "Emission Color":  # `emission #fff 5`, or `glow 5` in the material's own color
+            numbers = [v for v in vals if isinstance(v, (int, float))]
+            colors = [v for v in vals if v not in numbers]
+            bsdf.inputs["Emission Strength"].default_value = numbers[0] if numbers else 1.0
             GLOWING.add(mat.name)
+            glow = sock if not colors else glow
+            if not colors:
+                continue
+            vals = colors
+        elif len(vals) > 1:
+            raise Fail("'%s' takes one value" % key)
+        paint = tree.nodes.get("Paint") if sock.name == "Base Color" and sock.is_linked and tree.nodes.get("Along") else None
+        if paint:  # a ready-made material keeps its texture
+            set_socket(paint.inputs["Color"], vals[0])
+            mat.diffuse_color = list(paint.inputs["Color"].default_value)
+            continue
+        unplug(tree, sock)
+        set_socket(sock, vals[0])
         if sock.name == "Base Color":
             mat.diffuse_color = list(sock.default_value)
+            through = tree.nodes.get("Light through")
+            if through:
+                through.inputs["Color"].default_value = [math.sqrt(v) for v in sock.default_value]
+            if tree.nodes.get("Depth"):
+                tree.nodes.remove(tree.nodes["Depth"])
+                COLORED.add(mat.name)
         if sock.name in ("Metallic", "Roughness"):
             setattr(mat, sock.name.lower(), sock.default_value)
+    if glow is not None:
+        glow.default_value = bsdf.inputs["Base Color"].default_value
+    if new and "transmission" in keys and bsdf.outputs[0].links:
+        let_through(tree, bsdf)
+        COLORED.add(mat.name)
 
 
-def quick_material(name, color):
-    mat = bpy.data.materials.get(name)
-    if mat is None:
-        make_material({"name": name, "nodes": None, "inputs": [["color", [{"color": color}]]]})
-        mat = bpy.data.materials[name]
+def let_through(tree, bsdf):
+    """Glass that light falls through, like that of a window: for Cycles it is as dark as a wall."""
+    end = bsdf.outputs[0].links[0].to_socket
+    way, clear, mix = (tree.nodes.new("ShaderNode" + n) for n in ("LightPath", "BsdfTransparent", "MixShader"))
+    clear.name = "Light through"
+    clear.inputs["Color"].default_value = [math.sqrt(v) for v in bsdf.inputs["Base Color"].default_value]
+    tree.links.new(way.outputs["Is Shadow Ray"], mix.inputs[0])
+    tree.links.new(bsdf.outputs[0], mix.inputs[1])
+    tree.links.new(clear.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], end)
+    arrange(tree)
+
+
+def thickness(me, scale):
+    """How thick a closed shape is: its width for a ball or a cube, a little more than its wall for a bottle."""
+    if not is_closed(me):
+        return 0
+    me.calc_loop_triangles()
+    tris = numpy.empty(len(me.loop_triangles) * 3, dtype=numpy.int32)
+    me.loop_triangles.foreach_get("vertices", tris)
+    a, b, c = (coords(me) * numpy.abs(scale))[tris.reshape(-1, 3)].transpose(1, 0, 2)
+    area = numpy.linalg.norm(numpy.cross(b - a, c - a), axis=1).sum() / 2
+    return float(abs((a * numpy.cross(b, c)).sum())) / max(area, 1e-20)
+
+
+def deepen():
+    """For Cycles, colored glass and drinks color the light on its way through, the more the longer that is. The color
+    that was given is what comes out on the other side."""
+    deps = bpy.context.evaluated_depsgraph_get() if COLORED else None
+    for mat in filter(None, map(bpy.data.materials.get, sorted(COLORED))):
+        nodes = mat.node_tree.nodes
+        base = next(n for n in nodes if n.bl_idname == "ShaderNodeBsdfPrincipled").inputs["Base Color"]
+        end = next(n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial").inputs["Volume"]
+        color = list(base.default_value)[:3]
+        if base.is_linked or end.is_linked or min(color) > 0.97:
+            continue
+        wide, seen = [], set()
+        for ob in bpy.data.objects:
+            if ob.type != "MESH" or ob.data in seen or len(seen) > 9 or mat not in [s.material for s in ob.material_slots]:
+                continue
+            seen.add(ob.data)
+            now = ob.evaluated_get(deps)
+            wide.append(thickness(now.to_mesh(), ob.matrix_world.to_scale()))
+            now.to_mesh_clear()
+        wide = sorted(w for w in wide if w > 0)
+        if not wide:
+            continue
+        loss = [-math.log(max(v, 0.002)) / wide[len(wide) // 2] for v in color]
+        deep = nodes.new("ShaderNodeVolumeAbsorption")
+        deep.name = "Depth"
+        deep.inputs["Density"].default_value = max(loss)
+        deep.inputs["Color"].default_value = [1 - v / max(loss) for v in loss] + [1]
+        mat.node_tree.links.new(deep.outputs[0], end)
+        base.default_value = (1, 1, 1, 1)
+        if nodes.get("Light through"):
+            nodes["Light through"].inputs["Color"].default_value = (1, 1, 1, 1)
+        arrange(mat.node_tree)
+
+
+def material(m):
+    """A material of the text by name, or one made from a color. None is an empty slot."""
+    if m is None:
+        return None
+    mat = bpy.data.materials.get(m["name"])
+    if mat is None and "color" in m:
+        inputs = m.get("looks", [])
+        if not m.get("plain"):
+            inputs = [["color", [{"color": m["color"]}]], *inputs]
+        make_material({"name": m["name"], "nodes": m.get("nodes"), "plain": m.get("plain"), "inputs": inputs})
+        mat = bpy.data.materials[m["name"]]
     return mat
 
 
+def lay_grain():
+    """What the ready-made materials read: the place of each point in meters, with the longest side of the part along X."""
+    mats = {m for m in bpy.data.materials if m.node_tree and any(getattr(n, "attribute_name", "") == ".grain" for n in m.node_tree.nodes)}
+    done = set()
+    for ob in bpy.data.objects if mats else []:
+        me = ob.data
+        if ob.type != "MESH" or me in done or me.library or not len(me.vertices) or not mats & {s.material for s in ob.material_slots}:
+            continue
+        done.add(me)
+        co = coords(me) * numpy.abs(ob.matrix_world.to_scale())
+        size = numpy.ptp(co, axis=0)
+        co = numpy.roll(co, -int((size > 0.999 * size.max()).argmax()), axis=1)
+        grain = me.attributes.get(".grain")
+        if grain is not None and (grain.data_type, grain.domain) != ("FLOAT_VECTOR", "POINT"):
+            me.attributes.remove(grain)
+            grain = None
+        grain = grain or me.attributes.new(".grain", "FLOAT_VECTOR", "POINT")
+        grain.data.foreach_set("vector", co.astype(numpy.float32).ravel())
+
+
+def show_plain():
+    """glTF has no textures made of nodes: the ready-made materials get their plain color. Gives what undoes it."""
+
+    def put(sock, value):
+        undo.append(lambda old=tuple(sock.default_value): setattr(sock, "default_value", old))
+        sock.default_value = value
+
+    undo = []
+    for mat in bpy.data.materials:
+        nodes = mat.node_tree.nodes if mat.node_tree else {}
+        ready = all(nodes.get(n) for n in ("Along", "Paint", "Skin")) and nodes["Skin"].inputs["Base Color"].is_linked
+        skin = nodes["Skin"] if ready else next((n for n in nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+        out = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+        if not skin or not out or not ready and not nodes.get("Light through"):
+            continue
+        links = mat.node_tree.links
+        for sock in (*(skin.inputs if ready else ()), out.inputs["Surface"], out.inputs["Volume"]):
+            for link in list(sock.links):
+                undo.append(lambda links=links, a=link.from_socket, b=sock: links.new(a, b))
+                links.remove(link)
+        links.new(skin.outputs[0], out.inputs["Surface"])
+        if nodes.get("Depth"):
+            put(skin.inputs["Base Color"], mat.diffuse_color)
+        if ready:
+            skin.inputs["Base Color"].default_value = nodes["Paint"].inputs["Color"].default_value
+            skin.inputs["Roughness"].default_value = mat.roughness
+    return undo
+
+
+def feeding(sock, kind):
+    """The node of this kind that is plugged into an input."""
+    return next((l.from_node for l in sock.links if l.from_node.bl_idname == kind), None)
+
+
 def make_world(scene, spec):
-    world = bpy.data.worlds.new(spec["name"])
+    world = bpy.data.worlds.get(spec["name"]) or (EDIT and scene.world) or bpy.data.worlds.new(spec["name"])
     scene.world = world
     ensure_nodes(world)
     if spec["nodes"]:
         fill_tree(world.node_tree, spec["nodes"], "ShaderNodeOutputWorld")
         return
-    bg = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    bg = next((n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground"), None)
+    if bg is None:
+        raise Fail("the world has no Background to set; write its nodes instead")
+    turn = None
     for key, vals in spec["inputs"]:
         if not vals:
             raise Fail("'%s' needs a value" % key)
         k = norm(key)
         if k == "color":
+            unplug(world.node_tree, bg.inputs["Color"])
             set_socket(bg.inputs["Color"], vals[0])
             world.color = list(bg.inputs["Color"].default_value)[:3]
+            if len(vals) > 1:  # `world #334 .5`
+                bg.inputs["Strength"].default_value = plain(vals[1])
         elif k == "strength":
             set_socket(bg.inputs["Strength"], vals[0])
         elif k in ("image", "environmentimage", "hdri"):
-            env = world.node_tree.nodes.new("ShaderNodeTexEnvironment")
+            env = feeding(bg.inputs["Color"], "ShaderNodeTexEnvironment")
+            if env is None:
+                env = world.node_tree.nodes.new("ShaderNodeTexEnvironment")
+                env.location = (bg.location.x - 310, bg.location.y)
+                unplug(world.node_tree, bg.inputs["Color"])
+                world.node_tree.links.new(env.outputs["Color"], bg.inputs["Color"])
             env.image = load_image(plain(vals[0]))
-            env.location = (-300, 0)
-            world.node_tree.links.new(env.outputs["Color"], bg.inputs["Color"])
+            if len(vals) > 1:  # `world image "sky.hdr" .5`
+                bg.inputs["Strength"].default_value = plain(vals[1])
+        elif k in ("rot", "rotation", "rotate"):  # around Z, or all three
+            turn = [0, 0, *map(plain, vals)][-3:]
         else:
-            raise Fail("the world has no setting '%s'; use color, strength, image or nodes" % key)
+            raise Fail("the world has no setting '%s'; use color, strength, image, rot or nodes" % key)
+    if turn:
+        env = feeding(bg.inputs["Color"], "ShaderNodeTexEnvironment")
+        if env is None:
+            raise Fail("only a world with an image can be turned")
+        place = feeding(env.inputs["Vector"], "ShaderNodeMapping")
+        if place is None:
+            unplug(world.node_tree, env.inputs["Vector"])
+            place, way = (world.node_tree.nodes.new("ShaderNode" + n) for n in ("Mapping", "TexCoord"))
+            world.node_tree.links.new(way.outputs["Generated"], place.inputs["Vector"])
+            world.node_tree.links.new(place.outputs["Vector"], env.inputs["Vector"])
+            place.location = (env.location.x - 220, env.location.y)
+            way.location = (env.location.x - 440, env.location.y)
+        place.inputs["Rotation"].default_value = [math.radians(v) for v in turn]
 
 
 MENU_DEFAULTS = []
@@ -971,6 +1218,37 @@ def revolve(points, sides):
     return verts, faces
 
 
+def tapered(bottom, top, height, sides):
+    """A cylinder or cone around Z with a corner on +X. A radius of 0 makes a tip."""
+    verts, faces, rings = [], [], []
+    for r, z in ((bottom, -height / 2), (top, height / 2)):
+        if r < 1e-9:
+            rings.append([len(verts)] * sides)
+            verts.append((0, 0, z))
+            continue
+        rings.append(list(range(len(verts), len(verts) + sides)))
+        verts += [(r * math.cos(math.tau * i / sides), r * math.sin(math.tau * i / sides), z) for i in range(sides)]
+        faces.append(rings[-1])
+    a, b = rings
+    for i in range(sides):
+        j = (i + 1) % sides
+        faces.append(list(dict.fromkeys([a[i], a[j], b[j], b[i]])))
+    return verts, faces
+
+
+def lying(d):
+    """The matrix that lays a shape made along Z along another axis, or the other way round."""
+    m = {"x": ((0, 0, 1), (1, 0, 0), (0, 1, 0)), "y": ((1, 0, 0), (0, 0, 1), (0, -1, 0)), "z": ((1, 0, 0), (0, 1, 0), (0, 0, 1))}
+    m = Matrix(m[d.get("axis", "z")])
+    return m @ Matrix(((-1, 0, 0), (0, 1, 0), (0, 0, -1))) if d.get("back") else m
+
+
+def to_axis(bm, d):
+    m = lying(d)
+    for v in bm.verts:
+        v.co = m @ v.co
+
+
 def torus(major, minor, sides, around):
     verts, faces = [], []
     for i in range(sides):
@@ -984,6 +1262,27 @@ def torus(major, minor, sides, around):
     return verts, faces
 
 
+def leaf(length, width):
+    """A leaf from its stem at 0 0 0 along +X, folded along its middle and bent down to its tip."""
+    rows, across = 14, numpy.linspace(-1, 1, 7)
+    t = numpy.linspace(0, 1, rows + 1)
+    wide = t**0.6 * (1 - t) ** 0.8
+    wide *= width / 2 / wide.max()
+    way = numpy.radians(14 - 60 * (t[1:] + t[:-1]) / 2)
+    x = numpy.concatenate([[0], numpy.cos(way).cumsum()]) * length / rows
+    z = numpy.concatenate([[0], numpy.sin(way).cumsum()]) * length / rows
+    verts = [(0, 0, 0)]
+    for i in range(1, rows):
+        fold = 0.35 * (numpy.hypot(across, 0.2) - 0.2) * wide[i]
+        verts += [(x[i], a * wide[i], z[i] + f) for a, f in zip(across, fold)]
+    verts.append((x[-1], 0, z[-1]))
+    n, last = len(across), len(verts) - 1
+    faces = [(0, 1 + j, 2 + j) for j in range(n - 1)]
+    faces += [(a, a + n, a + n + 1, a + 1) for i in range(rows - 2) for j in range(n - 1) for a in [1 + i * n + j]]
+    faces += [(a, last, a + 1) for j in range(n - 1) for a in [1 + (rows - 2) * n + j]]
+    return verts, faces
+
+
 def prism(points, height, axis):
     """A flat outline pushed along an axis, centered on it."""
     n, h = len(points), height / 2
@@ -993,11 +1292,22 @@ def prism(points, height, axis):
     return verts, faces
 
 
-def make_mesh(spec):
+def round_sides(kind, d):
+    """How many sides a round shape has if the text doesn't say: more for large ones, which are seen from closer."""
+    if kind == "lathe":
+        r = max(abs(p[0]) for p in d["points"])
+    else:
+        r = max(d["r"]) if d.get("r") else max(d["size"][:2]) / 2 if d.get("size") else 1
+    return 32 if r <= 1 else 64 if r < 4 else 128
+
+
+def make_mesh(spec, solid=False):
+    """The mesh of a shape around its own origin; `solid` closes profiles that end away from the axis."""
     kind, d = spec["kind"], spec["data"]
+    radii = d.get("r")
     sides = [int(s) for s in d.get("sides", [])]
-    side = sides[0] if sides else 32
-    me = bpy.data.meshes.new(spec["name"])
+    side = sides[0] if sides else round_sides(kind, d)
+    me = bpy.data.meshes.new(label(spec))
     bm = bmesh.new()
     bm.loops.layers.uv.new("UVMap")
     identity = Matrix()
@@ -1008,14 +1318,20 @@ def make_mesh(spec):
         x, y = (sides + sides)[:2] if sides else (1, 1) if kind == "plane" else (10, 10)
         bmesh.ops.create_grid(bm, x_segments=x, y_segments=y, size=1, matrix=identity, calc_uvs=True)
     elif kind == "circle":
-        bmesh.ops.create_circle(bm, cap_ends=True, segments=max(side, 3), radius=1, matrix=identity, calc_uvs=True)
+        r = radii[0] if radii else 1
+        bmesh.ops.create_circle(bm, cap_ends=True, segments=max(side, 3), radius=r, matrix=identity, calc_uvs=True)
     elif kind == "sphere":
         rings = sides[1] if len(sides) > 1 else max(side // 2, 3)
-        bmesh.ops.create_uvsphere(bm, u_segments=max(side, 3), v_segments=rings, radius=1, matrix=identity, calc_uvs=True)
+        r = radii[0] if radii else 1
+        bmesh.ops.create_uvsphere(bm, u_segments=max(side, 3), v_segments=rings, radius=r, matrix=identity, calc_uvs=True)
     elif kind == "icosphere":
         if sides and side > 6:
             raise Fail("icosphere sides is the subdivision level, 1 to 6")
-        bmesh.ops.create_icosphere(bm, subdivisions=sides[0] if sides else 2, radius=1, matrix=identity, calc_uvs=True)
+        r = radii[0] if radii else 1
+        bmesh.ops.create_icosphere(bm, subdivisions=sides[0] if sides else 2, radius=r, matrix=identity, calc_uvs=True)
+    elif kind in ("cylinder", "cone") and radii:
+        top = radii[1] if len(radii) > 1 else radii[0] if kind == "cylinder" else 0
+        raw = tapered(radii[0], top, d["h"], max(side, 3))
     elif kind in ("cylinder", "cone"):
         top = d.get("top", 1 if kind == "cylinder" else 0)
         bmesh.ops.create_cone(bm, cap_ends=True, segments=max(side, 3), radius1=1, radius2=top, depth=2, matrix=identity, calc_uvs=True)
@@ -1025,13 +1341,21 @@ def make_mesh(spec):
         # `hole` is the hole's width as a share of the whole.
         hole = min(max(d.get("hole", 0.6), 0), 0.99)
         minor = (1 - hole) / 2
-        raw = torus(1 - minor, minor, max(side, 3), sides[1] if len(sides) > 1 else max(side // 2, 3))
+        major, minor = radii or (1 - minor, minor)
+        raw = torus(major, minor, max(side, 3), sides[1] if len(sides) > 1 else max(side // 2, 3) if sides else 16)
     elif kind == "lathe":
-        raw = revolve(d["points"], max(side, 3))
+        points = d["points"]
+        if d.get("closed", solid) and points[0] != points[-1]:
+            points = [[0, points[0][1]], *points, [0, points[-1][1]]]
+            points = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
+        raw = revolve(points, max(side, 3))
     elif kind == "prism":
         if len(d["points"]) < 3:
             raise Fail("prism needs at least 3 points")
         raw = prism(d["points"], d.get("height", 1), d.get("axis", "z"))
+    elif kind == "leaf":
+        long, wide = [*(d.get("size") or [1]), 0][:2]
+        raw = leaf(long, wide or long * 0.4)
     elif kind == "mesh":
         if "verts" not in d:
             raise Fail("mesh needs verts [(x, y, z), ...] and faces [(0, 1, 2), ...]")
@@ -1043,16 +1367,19 @@ def make_mesh(spec):
                 bm.faces.new([vs[i] for i in f])
             except ValueError:
                 raise Fail("face %s is used twice or repeats a vertex" % (tuple(f),))
-        if kind != "mesh" or len(raw[1]) > 1:
+        if kind != "leaf" and (kind != "mesh" or len(raw[1]) > 1):
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         box_uv(bm)
+    axis = d.get("axis", "z") if kind != "prism" else "z"
+    if axis != "z" or d.get("back"):
+        to_axis(bm, d)
     bm.to_mesh(me)
     bm.free()
-    size = d.get("size")
-    if size and kind == "torus" and len(size) == 2:
-        size = [size[0], size[0], size[1]]
-    if size and kind in ("cylinder", "cone") and len(size) == 2:
-        size = [size[0], size[0], size[1]]  # width x height
+    size = d.get("size") if kind != "leaf" else None
+    if size and kind in ("cylinder", "cone", "torus") and len(size) == 2:
+        size = {"x": [size[1], size[0], size[0]], "y": [size[0], size[1], size[0]], "z": [size[0], size[0], size[1]]}[axis]  # width x height
+    if size and kind in ("plane", "circle") and len(size) == 2 and axis != "z":
+        size = [0, *size] if axis == "x" else [size[0], 0, size[1]]
     box_fit(me, size)
     if kind == "torus" and size and len(size) == 3:
         me.update()
@@ -1070,52 +1397,83 @@ def box_uv(bm):
             l[uv].uv = (l.vert.co[a], l.vert.co[b])
 
 
-def make_data(spec):
-    """The datablock of an object and its type-specific settings."""
-    kind, d, name = spec["kind"], spec["data"], spec["name"]
+def set_data(data, d):
+    """The settings of a camera, a light, a text or a tube that are written down."""
     size = d.get("size")
-    if kind == "empty":
-        return None
-    if kind == "camera":
-        cam = bpy.data.cameras.new(name)
-        cam.lens = d.get("lens", 50)
+    if isinstance(data, bpy.types.Camera):
+        if "lens" in d:
+            data.type, data.lens = "PERSP", d["lens"]
         if "ortho" in d:
-            cam.type, cam.ortho_scale = "ORTHO", d["ortho"]
+            data.type, data.ortho_scale = "ORTHO", d["ortho"]
         if "clip" in d:
-            cam.clip_start, cam.clip_end = d["clip"]
-        return cam
-    if kind == "light":
-        light = bpy.data.lights.new(name, d["light"].upper())
-        light.energy = d.get("strength", 3 if d["light"] == "sun" else 100)
-        light.color = d.get("color", [1, 1, 1])[:3]
-        if "cone" in d or "blend" in d:
-            if d["light"] != "spot":
-                raise Fail("only a spot light has cone and blend")
-            light.spot_size = math.radians(d.get("cone", 45))
-            light.spot_blend = d.get("blend", light.spot_blend)
+            data.clip_start, data.clip_end = d["clip"]
+        if "dof" in d:
+            data.dof.use_dof = True
+            data.dof.focus_object = bpy.data.objects.get(d["dof"][0])
+            data.dof.aperture_fstop = d["dof"][1]
+    elif isinstance(data, bpy.types.Light):
+        if "strength" in d:
+            data.energy = d["strength"]
+        if "color" in d:
+            data.color = d["color"][:3]
+        if ("cone" in d or "blend" in d) and data.type != "SPOT":
+            raise Fail("only a spot light has cone and blend")
+        if "cone" in d:
+            data.spot_size = math.radians(d["cone"])
+        if "blend" in d:
+            data.spot_blend = d["blend"]
+        if size and data.type == "AREA":
+            data.size = size[0]
+            if len(size) > 1:
+                data.shape, data.size_y = "RECTANGLE", size[1]
+        elif size and data.type == "SUN":
+            data.angle = math.radians(size[0])
+        elif size:
+            data.shadow_soft_size = size[0]
+    elif isinstance(data, bpy.types.TextCurve):
+        if "body" in d:
+            data.body = d["body"]
         if size:
-            if d["light"] == "area":
-                light.size = size[0]
-                if len(size) > 1:
-                    light.shape, light.size_y = "RECTANGLE", size[1]
-            elif d["light"] == "sun":
-                light.angle = math.radians(size[0])
-            else:
-                light.shadow_soft_size = size[0]
-        return light
-    if kind == "text":
-        txt = bpy.data.curves.new(name, "FONT")
-        txt.body = d["body"]
-        txt.size = size[0] if size else 1
-        txt.extrude = d.get("extrude", 0)
-        txt.bevel_depth = d.get("bevel", 0)
-        txt.align_x = find_enum(txt.bl_rna.properties["align_x"], d.get("align", "CENTER")) or "CENTER"
-        txt.align_y = "CENTER"
+            data.size = size[0]
+        if "align" in d:
+            data.align_x = find_enum(data.bl_rna.properties["align_x"], d["align"]) or "CENTER"
         if "font" in d:
             path = os.path.join(BASE, d["font"])
             if not os.path.isfile(path):
                 raise Fail("font file not found: %s" % path)
-            txt.font = bpy.data.fonts.load(path)
+            data.font = bpy.data.fonts.load(path)
+    if isinstance(data, bpy.types.Curve):
+        for key, attr in (("extrude", "extrude"), ("bevel", "bevel_depth"), ("radius", "bevel_depth")):
+            if key in d:
+                setattr(data, attr, d[key])
+
+
+def label(spec):
+    """The name of the first copy, which is also that of the data."""
+    return spec["copies"][0]["name"] if spec.get("copies") else spec["name"]
+
+
+def make_data(spec):
+    """The datablock of an object and its type-specific settings."""
+    kind, d, name = spec["kind"], spec["data"], label(spec)
+    if spec.get("solid"):
+        return shaded(solid(spec), spec)
+    if kind == "empty":
+        return None
+    if kind == "camera":
+        cam = bpy.data.cameras.new(name)
+        set_data(cam, {"lens": 50, **d})
+        return cam
+    if kind == "light":
+        light = bpy.data.lights.new(name, d["light"].upper())
+        if d["light"] in ("point", "spot"):
+            light.shadow_soft_size = 0.05  # a bulb, with soft shadows
+        set_data(light, {"strength": 3 if d["light"] == "sun" else 100, **d})
+        return light
+    if kind == "text":
+        txt = bpy.data.curves.new(name, "FONT")
+        txt.align_y = "CENTER"
+        set_data(txt, {"align": "CENTER", **d})
         return txt
     if kind == "tube":
         cu = bpy.data.curves.new(name, "CURVE")
@@ -1134,21 +1492,1042 @@ def make_data(spec):
             p.handle_left_type = p.handle_right_type = "AUTO" if spec.get("smooth") else "VECTOR"
         sp.use_cyclic_u = d.get("closed", False)
         return cu
-    me = make_mesh(spec)
-    if "smooth" in spec:
+    return shaded(make_mesh(spec), spec)
+
+
+def shaded(me, spec):
+    """Smooth where the faces meet at less than the angle: as written, or 30 for round shapes."""
+    angle = spec.get("smooth", spec.get("shade", 0))
+    if angle:
         me.shade_smooth()
-        if spec["smooth"] < 180:
-            me.set_sharp_from_angle(angle=math.radians(spec["smooth"]))
+        if angle < 180:
+            me.set_sharp_from_angle(angle=math.radians(angle))
     return me
 
 
+# ------------------------------------------------------------ steps: several shapes, one closed solid
+
+
+def turn(rot):
+    """The rotation matrix of x, y, z angles in degrees. Quarter turns are exact."""
+    (cx, sx), (cy, sy), (cz, sz) = ((round(math.cos(a), 15), round(math.sin(a), 15)) for a in map(math.radians, rot))
+    return (numpy.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ numpy.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+            @ numpy.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+
+
+def angles(m):
+    """The x, y, z angles in degrees of a rotation matrix."""
+    return [math.degrees(a) for a in Matrix(m.tolist()).to_euler()]
+
+
+def coords(me):
+    co = numpy.empty(len(me.vertices) * 3, dtype=numpy.float32)
+    me.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3).astype(numpy.float64)
+
+
+def put_coords(me, co):
+    # Rounded, so that faces that meet in the text also meet exactly here.
+    me.vertices.foreach_set("co", (numpy.round(co, 6) + 0.0).astype(numpy.float32).ravel())
+    me.update()
+
+
+def is_closed(me):
+    """Every edge between exactly two faces: the surface has an inside."""
+    uses = numpy.empty(len(me.loops), dtype=numpy.int32)
+    me.loops.foreach_get("edge_index", uses)
+    return len(me.edges) > 0 and bool((numpy.bincount(uses, minlength=len(me.edges)) == 2).all())
+
+
+def volume(me):
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    v = bm.calc_volume(signed=True)
+    bm.free()
+    return v
+
+
+def from_curve(spec):
+    """Text and tubes as a closed mesh."""
+    ob = bpy.data.objects.new("bench", make_data({**spec, "solid": None}))
+    bench().collection.objects.link(ob)
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(evaluate()))
+    curve = ob.data
+    bpy.data.objects.remove(ob)
+    bpy.data.curves.remove(curve)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+def placed_mesh(spec, at, rot, scale, slot, slots):
+    """A shape as a mesh in the coordinates of the text."""
+    me = from_curve(spec) if spec["kind"] in ("text", "tube") else make_mesh(spec, solid=True)
+    me.transform(Matrix())
+    put_coords(me, coords(me) * scale @ turn(rot).T + at)
+    if numpy.prod(scale) < 0:
+        me.flip_normals()
+    for _ in range(slots):
+        me.materials.append(None)  # so that face slots survive being combined
+    me.polygons.foreach_set("material_index", [slot] * len(me.polygons))
+    return me
+
+
+BENCH = "blendpeek bench"
+
+
+def bench():
+    """A scene of its own to combine shapes in, so that large scenes don't slow it down."""
+    return bpy.data.scenes.get(BENCH) or bpy.data.scenes.new(BENCH)
+
+
+def evaluate():
+    layer = bench().view_layers[0]
+    layer.update()
+    return layer.depsgraph
+
+
+def weld(bm, dist):
+    """Joins points in the same place, but not where a face comes by twice, like around a hole that touches its
+    edge: the face would fall in two, and one of them would close the hole."""
+    groups = {}
+    for v, to in bmesh.ops.find_doubles(bm, verts=bm.verts, dist=dist)["targetmap"].items():
+        groups.setdefault(to, [to]).append(v)
+    joined = {}
+    for to, (first, *others) in groups.items():
+        faces, taken = set(first.link_faces), [first]
+        for v in others:
+            near = {e.other_vert(v) for e in v.link_edges}
+            if faces.isdisjoint(v.link_faces) or not near.isdisjoint(taken):
+                joined[v] = to
+                taken.append(v)
+                faces.update(v.link_faces)
+    bmesh.ops.weld_verts(bm, targetmap=joined)
+
+
+def clean(me):
+    """Joins flat faces and straight edges that combining left in pieces."""
+    for welded in (True, False):
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        area = sum(f.calc_area() for f in bm.faces)
+        if welded:
+            weld(bm, 2e-6)
+            bmesh.ops.dissolve_degenerate(bm, dist=2e-6, edges=bm.edges)
+        bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(0.05), verts=bm.verts, edges=bm.edges, delimit={"MATERIAL"})
+        ok = len(bm.faces) > 0 and all(e.is_manifold for e in bm.edges)
+        # The surface has to stay the same.
+        ok = ok and abs(sum(f.calc_area() for f in bm.faces) - area) < 1e-4 * area
+        if ok:
+            bm.to_mesh(me)
+        bm.free()
+        if ok:
+            return
+
+
+def combine(a, b, how):
+    """Mesh `a` with `b` added ("UNION"), cut out ("DIFFERENCE"), or where both are ("INTERSECT"). Uses up both."""
+    both_closed = is_closed(a) and is_closed(b)
+    obs = [bpy.data.objects.new("bench", m) for m in (a, b)]
+    for ob in obs:
+        bench().collection.objects.link(ob)
+    mod = obs[0].modifiers.new("with", "BOOLEAN")
+    mod.object, mod.operation = obs[1], how
+    mod.material_mode = "INDEX"
+    known = [e.identifier for e in mod.bl_rna.properties["solver"].enum_items]
+    out = None
+    # The quick solver needs closed shapes, and always gives one back.
+    for solver in ["MANIFOLD", "EXACT"] if both_closed and "MANIFOLD" in known else ["EXACT"]:
+        mod.solver = solver
+        if out is not None:
+            bpy.data.meshes.remove(out)
+        out = bpy.data.meshes.new_from_object(obs[0].evaluated_get(evaluate()))
+        if is_closed(out) or not both_closed:
+            break
+    for ob in obs:
+        bpy.data.objects.remove(ob)
+    for me in (a, b):
+        bpy.data.meshes.remove(me)
+    clean(out)
+    return out
+
+
+def joined(meshes):
+    """One mesh from several that don't touch."""
+    if len(meshes) == 1:
+        return meshes[0]
+    bm = bmesh.new()
+    for me in meshes:
+        bm.from_mesh(me)
+    for me in meshes[1:]:
+        bpy.data.meshes.remove(me)
+    bm.to_mesh(meshes[0])
+    bm.free()
+    return meshes[0]
+
+
+def box(co):
+    return numpy.array([co.min(0), co.max(0)])
+
+
+def apart(a, b, gap=1e-5):
+    return bool((a[0] > b[1] + gap).any() or (b[0] > a[1] + gap).any())
+
+
+def in_groups(meshes):
+    """Puts shapes that don't touch each other together, so they can be combined at once."""
+    groups = []
+    for me in meshes:
+        b = box(coords(me))
+        for g in groups:
+            if all(apart(b, o) for o in g[1]):
+                g[0].append(me)
+                g[1].append(b)
+                break
+        else:
+            groups.append(([me], [b]))
+    return [joined(g[0]) for g in groups]
+
+
+def span(b):
+    return ", ".join("%s %s..%s" % (a, short(lo), short(hi)) for a, lo, hi in zip("xyz", *b))
+
+
+def short(v):
+    return ("%.3f" % v).rstrip("0").rstrip(".").replace("-0", "0") if abs(v) < 5e-4 else ("%.3f" % v).rstrip("0").rstrip(".")
+
+
+def step_shapes(step, part, home, slots):
+    """The shapes of `add`, `cut`, `keep` or `hole`, in the coordinates of the text."""
+    d = dict(step["data"])
+    here = box(coords(part))
+    reach = float(numpy.linalg.norm(here[1] - here[0])) * 4 + 1
+    axis = "xyz".index(d.get("axis", "z"))
+    drill, kind, depth = step["kind"] == "hole", step["kind"], None
+    through = d.pop("through", False)
+    if drill:
+        kind = "cylinder" if "r" in d else "cube"
+        depth, back = d.pop("depth", None), d.pop("back", False)
+        through = not depth
+        if kind == "cube":
+            w, t = d["size"]
+            d.pop("axis", None)
+            d["size"] = [[reach, w, t], [w, reach, t], [w, t, reach]][axis]
+        else:
+            d["h"] = reach
+    elif through:
+        d["h"] = reach
+    out = []
+    for c in step["copies"]:
+        at = step_place(step, c, home)
+        if through:
+            # Where it is along its own axis makes no difference.
+            way = turn(c["rot"])[:, axis]
+            at = at + way * (here.mean(axis=0) - at).dot(way)
+        me = placed_mesh({"kind": kind, "data": d, "name": "step", "smooth": step["smooth"]}, at * 0, c["rot"], c["scale"], step["slot"], slots)
+        if kind in ("cylinder", "cone", "sphere", "icosphere", "torus", "lathe", "tube") and "sides" not in d:
+            shaded(me, {"shade": 30})
+        co = coords(me)
+        if step["on"] is not None:
+            # `on 0.2`: the lowest point is at that height.
+            at[2] = step["on"] + c["at"][2] - (0 if step["lifted"] else co[:, 2].min())
+        if drill and depth:
+            # From outside to `depth` below the first surface it meets.
+            way = numpy.zeros(3)
+            way[axis] = -1 if not back else 1
+            start = at.copy()
+            start[axis] = here[0][axis] - 1 if back else here[1][axis] + 1
+            tree = BVHTree.FromPolygons(coords(part).tolist(), [list(p.vertices) for p in part.polygons])
+            hit = tree.ray_cast(Vector(start), Vector(way))[0]
+            surface = hit[axis] if hit else (here[0] if back else here[1])[axis]
+            at[axis] = surface + way[axis] * (depth - reach / 2)
+        put_coords(me, co + at)
+        out.append(me)
+    return out
+
+
+def solid(spec):
+    """The shape of a line after its steps: one mesh around the place where the first shape is."""
+    s = spec["solid"]
+    slots = max([len(spec.get("mats", []))] + [st.get("slot", 0) + 1 for st in s["steps"]])
+    home = numpy.array(s["home"], dtype=numpy.float64)
+    for st in s["steps"]:
+        if st.get("leans"):
+            for c in st["copies"]:
+                c["at"] = (turn(s["rot"]) @ c["at"]).tolist()
+                c["rot"] = angles(turn(s["rot"]) @ turn(c["rot"])) if any(c["rot"]) else s["rot"]
+            if st["op"] != "hole":
+                note(spec, "the %s leans like the first shape; give it a 'rot' for another way" % st["op"])
+    part = placed_mesh(spec, home * 0, s["rot"], s["scale"], 0, slots)
+    # Heights count from the surface it will stand on.
+    lift = numpy.array([0, 0, -coords(part)[:, 2].min() if "on" in spec and not spec.get("lifted") else 0])
+    home += lift
+    places = together(spec, part, home, lift)
+    if places is None:
+        spec["first"] = coords(part)
+        put_coords(part, coords(part) + home)
+    else:
+        part = all_copies(spec, part, places)
+        s["together"] = True
+        home = places.mean(axis=0)
+        s["home"] = home - lift
+        spec["first"] = coords(part) - home
+        GONE.update(c["name"] for c in spec["copies"][1:])
+        spec["copies"] = [{**spec["copies"][0], "at": (s["home"] + s["moved"]).tolist(), "rot": [0, 0, 0], "scale": [1, 1, 1]}]
+    middle = home
+    if any(s["moved"]) and max(abs(home[:2])) < 1e-9 and not any(a for c in spec["copies"] for a in c["rot"][:2]):
+        # What was built around 0 0 0 and then moved is placed by that point, and so are its copies.
+        middle = home * 0
+        spec["first"] = spec["first"] + home
+        for c in spec["copies"]:
+            c["at"] = [a - h for a, h in zip(c["at"], s["home"])]
+    own = turn(s["rot"]) if spec["kind"] == "prism" else turn(s["rot"]) @ numpy.array(lying(spec["data"]))
+    part = run_steps(spec, part, home, slots, own)
+    put_coords(part, coords(part) - middle)
+    index = numpy.empty(len(part.polygons), dtype=numpy.int32)
+    part.polygons.foreach_get("material_index", index)
+    part.materials.clear()
+    part.polygons.foreach_set("material_index", index)
+    bm = bmesh.new()
+    bm.from_mesh(part)
+    for name in [l.name for l in bm.loops.layers.uv]:
+        bm.loops.layers.uv.remove(bm.loops.layers.uv[name])
+    bm.loops.layers.uv.new("UVMap")
+    box_uv(bm)
+    bm.to_mesh(part)
+    bm.free()
+    part.name = label(spec)
+    return part
+
+
+def together(spec, first, home, lift):
+    """Where the copies of the first shape are, if the steps are about all of them: a seat added across two supports
+    makes one solid, not two supports with a seat each. None if the steps are about each copy."""
+    s, copies = spec["solid"], spec["copies"]
+    steps = [st for st in s["steps"] if "copies" in st]
+    if len(copies) < 2 or s["turned"] or not any(any(st["given"]) for st in steps):
+        return None
+    places = numpy.array([c["at"] for c in copies]) - s["moved"] + lift
+    boxes = numpy.array([box(coords(first) * c["scale"] @ turn(c["rot"]).T + at) for c, at in zip(copies, places)])
+    one = box(coords(first) + home)[None]
+    if all(misses(one, steps, shift, home) for shift in (home * 0, home * (1, 1, 0), home)):
+        if misses(boxes, steps, home * 0, places.mean(axis=0)):
+            return None
+        if "{" not in spec["name"]:
+            return places
+        # `Leg_{1}` wants each by itself: what is at another copy is that one's.
+        for st in steps:
+            mine = [c for c in st["copies"] if touching(rough_box(st, step_place(st, c, home), c), one).any()]
+            st["copies"] = mine or st["copies"]
+    elif numpy.allclose(places[0], home):
+        # Tied together by what is added to them.
+        tied = numpy.arange(len(copies)) == 0
+        adds = [rough_box(st, step_place(st, c, home), c) for st in steps if st["op"] == "add" and any(st["given"]) for c in st["copies"]]
+        used = [False] * len(adds)
+        found = True
+        while found:
+            found = False
+            for i, b in enumerate(adds):
+                if not used[i] and (touching(b, boxes[tied]).any() or any(u and not apart(b, a) for u, a in zip(used, adds))):
+                    used[i] = found = True
+                    tied |= touching(b, boxes)
+        if tied.all():
+            return places
+    return None
+
+
+def all_copies(spec, first, places):
+    """The copies of the first shape as one mesh, in the coordinates of the text."""
+    shapes = []
+    for c, at in zip(spec["copies"], places):
+        me = first.copy()
+        put_coords(me, coords(first) * c["scale"] @ turn(c["rot"]).T + at)
+        if numpy.prod(c["scale"]) < 0:
+            me.flip_normals()
+        shapes.append(me)
+    bpy.data.meshes.remove(first)
+    part, *others = in_groups(shapes)
+    for me in others:
+        part = combine(part, me, "UNION")
+    note(spec, "the %d copies are one object, because the steps are about all of them" % len(places))
+    return part
+
+
+def step_place(st, c, home):
+    """Where a step's shape goes. What isn't given is the middle of the first shape."""
+    return numpy.array([a if g else a + h for a, g, h in zip(c["at"], st["given"], home)])
+
+
+def run_steps(spec, part, home, slots, own):
+    """Adds to a shape and cuts it, in the coordinates of the text. `own` is how the first shape is turned."""
+    steps = spec["solid"]["steps"]
+    before, width = None, 0  # the part as it was before the bevels right before a shell
+    here = box(coords(part))[None]
+    if home.any() and misses(here, steps, home * 0, home):
+        # Written from the middle of the first shape instead of in the same coordinates, sideways or also in height.
+        beside = home * (1, 1, 0)
+        for shift, buried, what in ((beside, True, "X and Y of the steps"), (home, False, "the steps"), (beside, False, "X and Y of the steps")):
+            if shift.any() and not misses(here, steps, shift, home, buried):
+                for st in steps:
+                    for c in st.get("copies", []):
+                        c["at"] = [a + h if g else a for a, g, h in zip(c["at"], st["given"], shift)]
+                note(spec, what + " were read from the center of the first shape")
+                break
+    for st in steps:
+        op = st["op"]
+        if op in ("add", "cut", "keep", "hole"):
+            here = box(coords(part))
+            shapes = step_shapes(st, part, home, slots)
+            if op in ("cut", "hole"):
+                reach = [(me, box(coords(me))) for me in shapes]
+                shapes = [me for me, there in reach if not apart(here, there)]
+                for me, there in reach:
+                    if apart(here, there):
+                        note(spec, "the %s at %s is outside the part, which spans %s" % (op, span(there), span(here)))
+                        bpy.data.meshes.remove(me)
+            if op == "keep" and len(shapes) > 1:
+                whole = shapes[0]
+                for me in shapes[1:]:
+                    whole = combine(whole, me, "UNION")
+                shapes = [whole]
+            how = {"add": "UNION", "keep": "INTERSECT"}.get(op, "DIFFERENCE")
+            for me in in_groups(shapes):
+                had, whole = volume(part), is_closed(part)
+                part = combine(part, me, how)
+                # Crumbs are nothing: a shape cut by the same one, turned.
+                if not len(part.polygons) or how != "UNION" and whole and volume(part) < 1e-5 * had:
+                    raise Fail("nothing is left after '%s'" % op)
+                if how == "DIFFERENCE" and is_closed(part) and abs(volume(part) - had) < 1e-9 * max(had, 1e-9):
+                    note(spec, "the %s takes nothing away; the part spans %s" % (op, span(here)))
+        elif op == "bevel":
+            before = before or part.copy()
+            width = max(width, st["width"])
+            bevel(part, st, own)
+        elif op == "shell":
+            plain = spec["kind"] == "lathe" and st is steps[0] and not spec["solid"].get("together")
+            part = shell(part, st, before, width, own, plain and (lambda step: turned_inside(spec, step, own, home, slots)))
+        elif op == "noise":
+            part = bumps(part, st, home)
+        elif op == "puff":
+            part = puff(part, st["height"])
+        elif op == "mirror":
+            other = part.copy()
+            co = coords(other)
+            co[:, st["axis"]] = 2 * (st["at"] or 0) - co[:, st["axis"]]
+            put_coords(other, co)
+            other.flip_normals()
+            part = combine(part, other, "UNION")
+        if before is not None and op != "bevel":
+            bpy.data.meshes.remove(before)
+            before, width = None, 0
+    if before is not None:
+        bpy.data.meshes.remove(before)
+    return part
+
+
+def touching(b, boxes, gap=1e-5):
+    """Which of the boxes a box touches."""
+    return ((b[0] <= boxes[:, 1] + gap) & (boxes[:, 0] <= b[1] + gap)).all(axis=1)
+
+
+def misses(grown, steps, shift, home, buried=False):
+    """How many shapes of the steps don't touch what is there before them, if all are moved by `shift`.
+    With `buried` also those that would add nothing, because they are inside of it."""
+    count = 0
+    for st in steps:
+        for c in st.get("copies", []):
+            at = step_place(st, c, home) + shift * numpy.array(st["given"])
+            b = rough_box(st, at, c)
+            if not touching(b, grown).any():
+                count += 1
+            elif st["op"] == "add":
+                count += buried and bool(((grown[:, 0] <= b[0]) & (b[1] <= grown[:, 1])).all(axis=1).any())
+                grown = numpy.concatenate([grown, b[None]])
+    return count
+
+
+def rough_box(st, at, c):
+    """About where a shape of a step is."""
+    d, kind = st["data"], st["kind"]
+    if kind in ("hole", "text") or d.get("through"):
+        way = numpy.abs(turn(c["rot"])[:, "xyz".index(d.get("axis", "z"))])
+        half = way * 1e9 + max(d.get("r") or d.get("size") or [0.01])
+        return numpy.array([at - half, at + half])
+    if kind == "tube":
+        co, wide = numpy.array(d["points"], dtype=numpy.float64), d["radius"]
+    else:
+        me = make_mesh({"kind": kind, "data": d, "name": "rough"}, solid=True)
+        co, wide = coords(me), 0
+        bpy.data.meshes.remove(me)
+    b = box(co * c["scale"] @ turn(c["rot"]).T + at) + [[-wide], [wide]]
+    if st["on"] is not None:
+        b[:, 2] += st["on"] + c["at"][2] - (at[2] if st["lifted"] else b[0, 2])
+    return b
+
+
+def bevel(me, step, own):
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.normal_update()
+    lo, hi = box(coords(me))
+    near = 1e-4 * float((hi - lo).max())
+    sharp = [e for e in bm.edges if len(e.link_faces) == 2 and e.calc_face_angle_signed(0) > math.radians(30)]
+
+    def found(which, to):
+        way = Vector(to @ (SIDES[which] if which in SIDES else numpy.eye(3)["xyz".index(which)]))
+        if which not in SIDES:
+            return [e for e in sharp if abs((e.verts[1].co - e.verts[0].co).normalized().dot(way)) > 0.9999]
+        far = max(v.co.dot(way) for v in bm.verts)
+        return [e for e in sharp if all(far - v.co.dot(way) < near for v in e.verts)]
+
+    # The sides are those of the world, or else those of the shape itself, if it is turned.
+    edges = set(sharp if not step["edges"] else [])
+    for which in step["edges"]:
+        edges.update(found(which, numpy.eye(3)) or found(which, own))
+    edges = [e for e in sharp if e in edges]
+    if not edges:
+        bm.free()
+        raise Fail("bevel found no sharp %s edges" % " or ".join({"z": "vertical"}.get(e, e) for e in step["edges"]))
+    bmesh.ops.bevel(bm, geom=edges, offset=step["width"], offset_type="OFFSET", segments=step["seg"], profile=0.5,
+                    affect="EDGES", clamp_overlap=True)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=2e-6)
+    bm.to_mesh(me)
+    bm.free()
+
+
+SIDES = {"left": (-1, 0, 0), "right": (1, 0, 0), "front": (0, -1, 0), "back": (0, 1, 0), "bottom": (0, 0, -1), "top": (0, 0, 1)}
+
+
+def finer(bm, cell):
+    """Divides the faces until no edge is much longer than `cell`."""
+    while len(bm.faces) < 60000:
+        long = [e for e in bm.edges if e.calc_length() > cell * 1.001]
+        if not long:
+            break
+        bmesh.ops.subdivide_edges(bm, edges=long, cuts=1, use_grid_fill=True)
+    bm.normal_update()
+    for f in [f for f in bm.faces if len(f.verts) > 4]:
+        if not filled(bm, f, cell * 0.8):
+            bmesh.ops.triangulate(bm, faces=[f])
+
+
+def filled(bm, f, gap):
+    """Even triangles instead of a face with many corners, which stay as they are."""
+    ring, start = list(f.verts), f.verts[0].co.copy()
+    u = f.normal.orthogonal().normalized()
+    v = f.normal.cross(u)
+    flat = numpy.array([((p.co - start).dot(u), (p.co - start).dot(v)) for p in ring])
+    low, high = flat.min(axis=0), flat.max(axis=0)
+    x, y = numpy.meshgrid(numpy.arange(low[0], high[0], gap), numpy.arange(low[1], high[1], gap * 0.866))
+    x[1::2] += gap / 2
+    p = numpy.stack([x.ravel(), y.ravel()], axis=1)
+    inside, far = numpy.zeros(len(p), bool), numpy.full(len(p), numpy.inf)
+    for a, b in zip(flat, numpy.roll(flat, -1, axis=0)):
+        way, to = b - a, p - a
+        over = (a[1] > p[:, 1]) != (b[1] > p[:, 1])
+        inside ^= over & (to[:, 0] < way[0] * to[:, 1] / (way[1] or 1))
+        t = numpy.clip(to @ way / max(way @ way, 1e-20), 0, 1)
+        far = numpy.minimum(far, numpy.linalg.norm(to - t[:, None] * way, axis=1))
+    p = p[inside & (far > gap / 2)]
+    points = [Vector(c) for c in (*flat, *p)]
+    _, _, tris, of, _, _ = mathutils.geometry.delaunay_2d_cdt(points, [], [list(range(len(ring)))], 1, 1e-7)
+    if not tris or any(len(o) != 1 for o in of) or len(of) != len(points):
+        return False
+    # An image on the face stays where it was.
+    maps = []
+    for layer in bm.loops.layers.uv.values():
+        uv = numpy.array([l[layer].uv for l in f.loops])
+        maps.append((layer, numpy.linalg.lstsq(numpy.c_[flat, numpy.ones(len(flat))], uv, rcond=None)[0]))
+    verts = ring + [bm.verts.new(start + u * float(a) + v * float(b)) for a, b in p]
+    index, smooth = f.material_index, f.smooth
+    bm.faces.remove(f)
+    for t in tris:
+        new = bm.faces.new([verts[of[i][0]] for i in t])
+        new.material_index, new.smooth, new.normal = index, smooth, u.cross(v)
+        for layer, to in maps:
+            for l, i in zip(new.loops, t):
+                c = points[of[i][0]]
+                l[layer].uv = numpy.array((c[0], c[1], 1)) @ to
+    return True
+
+
+def bumps(me, step, home):
+    """Moves the surface out by 0 to `height`, in bumps about `size` wide: hills from a plane, a rock from a ball."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.normal_update()
+    b = box(coords(me))
+    large, whole = float((b[1] - b[0]).max()), is_closed(me)
+    wide = step["size"] or large / (2 if whole else 3)
+    finer(bm, max(wide * (0.65 if whole else 0.125), large / 200))
+    bm.normal_update()
+    verts, way = list(bm.verts), None
+    if step["side"]:
+        way = Vector(SIDES[step["side"]])
+        verts = [v for v in verts if any(f.normal.dot(way) > 0.5 for f in v.link_faces)]
+        if not verts:
+            bm.free()
+            raise Fail("noise found no %s" % step["side"])
+    middle, start = Vector(home), Vector(step["from"])
+    level = numpy.array([noise.fractal((v.co - middle) / wide + start, 1, 2, 3) for v in verts])
+    level = (level - level.min()) / max(level.max() - level.min(), 1e-9)
+    if step["clear"] is not None:
+        far = numpy.array([(v.co - middle).length for v in verts])
+        t = numpy.clip((far - step["clear"]) / wide, 0, 1)
+        level *= t * t * (3 - 2 * t)
+        if level.max() < 1e-6:
+            bm.free()
+            raise Fail("with 'clear %s' no part of the shape is left for the noise" % short(step["clear"]))
+        level /= level.max()
+    to = [v.co + (way or v.normal) * (float(l) * step["height"]) for v, l in zip(verts, level)]
+    for v, co in zip(verts, to):
+        v.co = co
+    bm.to_mesh(me)
+    bm.free()
+    put_coords(me, coords(me))
+    return me
+
+
+def puff(me, height):
+    """The flat sides swell out like those of a cushion: the widest by `height` in its middle, none at their edges,
+    which are pulled in, all but the corners."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    b = box(coords(me))
+    finer(bm, float((b[1] - b[0]).max()) / 36)
+    bm.normal_update()
+    bm.verts.index_update()
+    bm.faces.index_update()
+    # Which faces lie in one plane with their neighbors.
+    side = {}
+    for f in bm.faces:
+        if f in side:
+            continue
+        side[f], todo = f, [f]
+        while todo:
+            a = todo.pop()
+            for c in (l.face for e in a.edges for l in e.link_loops):
+                if c not in side and c.normal.dot(f.normal) > 0.99999:
+                    side[c] = f
+                    todo.append(c)
+    wide = {}
+    for f, first in side.items():
+        wide[first] = wide.get(first, 0) + f.calc_area()
+    # The little faces that something round is made of are no flat sides.
+    wide = {first for first, a in wide.items() if a > 0.01 * sum(wide.values())}
+    of = [{side[f] for f in v.link_faces} for v in bm.verts]
+    free = numpy.array([not v.is_boundary and len(s) == 1 and s <= wide for v, s in zip(bm.verts, of)])
+    co = numpy.array([v.co for v in bm.verts])
+    tris = numpy.array([[l.vert.index for l in t] for t in bm.calc_loop_triangles()])
+    # A skin under even pressure: how far it goes is the solution of a Poisson equation on the sides.
+    n, (i, j, k) = len(co), tris.T
+    area = numpy.linalg.norm(numpy.cross(co[j] - co[i], co[k] - co[i]), axis=1) / 2
+    real = area > 1e-6 * area.mean()  # three points in a line are none
+    push = numpy.bincount(tris.ravel(), numpy.repeat(area / 3, 3), n) * free
+    ends, pull = [], []
+    for a, c, d in ((i, j, k), (j, k, i), (k, i, j)):
+        u, v = co[c] - co[a], co[d] - co[a]
+        ends.append((c, d))
+        pull.append((u * v).sum(axis=1) * real / numpy.where(real, 4 * area, 1))
+    (p, q), w = numpy.concatenate(ends, axis=1), numpy.concatenate(pull)
+    whole = numpy.bincount(p, w, n) + numpy.bincount(q, w, n)
+
+    def pulled(h):
+        return (whole * h - numpy.bincount(p, w * h[q], n) - numpy.bincount(q, w * h[p], n)) * free
+
+    def solved(rest):
+        h, to, size = numpy.zeros(n), rest.copy(), rest @ rest
+        start = size
+        for _ in range(2000):
+            if size <= 1e-10 * start or not size:
+                break
+            back = pulled(to)
+            if to @ back <= 0:
+                break
+            step = size / (to @ back)
+            h += step * to
+            rest = rest - step * back
+            new = rest @ rest
+            to, size = rest + new / size * to, new
+        return h
+
+    h = solved(push)
+    if h.max() <= 0:
+        bm.free()
+        raise Fail("puff needs a flat side to swell out, like those of a cube")
+    # Nor does a narrow one do anything, such as the strips around a cylinder.
+    high = {}
+    for s, v, inner in zip(of, h, free):
+        if inner:
+            first = next(iter(s))
+            high[first] = max(high.get(first, 0), v)
+    free = numpy.array([bool(f) and high[next(iter(s))] > 0.05 * h.max() for s, f in zip(of, free)])
+    h *= height / h.max() * free
+    # A cover can't stretch: where it rises steeply from an edge, it pulls that in.
+    up = numpy.array([f.normal for f in bm.faces])[[t[0].face.index for t in bm.calc_loop_triangles()]]
+    rise = sum(h[a][:, None] * numpy.cross(up, co[d] - co[c]) for a, c, d in ((i, j, k), (j, k, i), (k, i, j)))
+    steep = numpy.stack([numpy.bincount(tris.ravel(), numpy.repeat(rise[:, x] / 2, 3), n) for x in range(3)], axis=1)
+    steep /= numpy.maximum(numpy.bincount(tris.ravel(), numpy.repeat(area, 3), n), 1e-12)[:, None]
+    for x in range(3):
+        edge = steep[:, x] * ~free * abs(height) / 3
+        edge += solved(-pulled(edge))
+        co[:, x] += edge
+    for v, at, l in zip(bm.verts, co, h):
+        v.co = Vector(at) + (v.link_faces[0].normal * float(l) if l else Vector())
+    bm.to_mesh(me)
+    bm.free()
+    put_coords(me, coords(me))
+    return me
+
+
+def shell(me, steps, before, width, own, outline=None):
+    """Hollows the part out, leaving a wall, with sides open or none. `before` is the part without its last bevels,
+    `outline` finds the space in the outline of a shape that is only turned."""
+    insides = []
+    for side in steps["open"] or [None]:
+        step = {**steps, "open": side}
+        inside = shrunk(me, step, width, own)
+        if inside is None and before is not None and width < 1.5 * step["wall"]:
+            # Behind a small bevel the wall has a plain corner.
+            inside = shrunk(before, step, 0, own)
+        found = [inside] if inside else outline(step) if outline else []
+        if not found:
+            raise Fail("can't hollow this shape with a wall of %s; try a thinner one, or shell before bevel, or cut the inside out" % short(step["wall"]))
+        insides += found
+    for inside in insides:
+        me = combine(me, inside, "DIFFERENCE")
+    return me
+
+
+def turned_inside(spec, step, own, home, slots):
+    """The space inside the walls of a lathe shape, from its outline, where details may be finer than the wall."""
+    d, s = spec["data"], spec["solid"]
+    if d.get("size") or not numpy.allclose(s["scale"], 1):
+        return []
+    way = 0
+    if step["open"]:
+        # Along its axis, as a side of the world or of the shape itself.
+        sides = [(own.T @ SIDES[step["open"]])[2], SIDES[step["open"]][2]]
+        way = next((round(v) for v in sides if abs(v) > 0.99), 0)
+        if not way:
+            return []
+    points = [tuple(p) for p in d["points"]]
+    if points[0] == points[-1]:
+        points.pop()
+    else:
+        points = [(0, points[0][1]), *points, (0, points[-1][1])]
+    points = numpy.array([p for i, p in enumerate(points) if p != points[i - 1]], dtype=numpy.float64)
+    size = numpy.ptp(points, axis=0).max()
+    points /= size
+    wall, floor = step["wall"] / size, (step["floor"] or step["wall"]) / size
+    after = numpy.roll(points, -1, axis=0)
+    if (points[:, 0] * after[:, 1] - after[:, 0] * points[:, 1]).sum() < 0:
+        points = points[::-1]
+        after = numpy.roll(points, -1, axis=0)
+    along = after - points
+    along /= numpy.linalg.norm(along, axis=1)[:, None]
+    out = numpy.stack([along[:, 1], -along[:, 0]], axis=1)
+    axis = (points[:, 0] < 1e-7) & (after[:, 0] < 1e-7)
+    end = (points[:, 1] * way).max() if way else 0
+    opened = (out[:, 1] * way > 0.9) & (points[:, 1] * way > end - 1e-4) & (after[:, 1] * way > end - 1e-4) & (way != 0)
+    if way and not opened.any():
+        return []
+    walls = numpy.where(out[:, 1] < -0.9, floor, wall)
+    solid = ~axis & ~opened
+    # All lines where the space could end: the walls moved in, and around corners that stick into it.
+    spots, lines = [], []
+
+    def line(*places, closed=False):
+        n = len(spots)
+        spots.extend(places)
+        lines.extend((n + i, n + i + 1) for i in range(len(places) - 1))
+        if closed:
+            lines.append((n + len(places) - 1, n))
+
+    line(*points, closed=True)
+    ways = []
+    for i in range(len(points)):
+        a, b, t, o, w = points[i], after[i], along[i], out[i], walls[i]
+        if solid[i]:
+            # On through the open side.
+            line(a - o * w - t * w * opened[i - 1], b - o * w + t * w * opened[(i + 1) % len(points)])
+            if solid[i - 1] and along[i - 1][0] * t[1] - along[i - 1][1] * t[0] < -1e-6:
+                r = max(w, walls[i - 1])
+                line(*(a + (r * math.cos(v * math.tau / 32), r * math.sin(v * math.tau / 32)) for v in range(32)), closed=True)
+        elif opened[i]:
+            ways.append((min(a[0], b[0]), max(a[0], b[0]), sorted((a[1], a[1] + 2 * w * way))))
+            line(a, b, b + o * 2 * w, a + o * 2 * w, closed=True)
+    at, _, faces, *_ = mathutils.geometry.delaunay_2d_cdt([Vector(p) for p in spots], lines, [], 0, 1e-7)
+    at = numpy.array(at, dtype=numpy.float64)
+    faces = numpy.array([f for f in faces if len(f) == 3])
+    middle = at[faces].mean(axis=1)
+    # Inside the shape, or in front of its open side ...
+    x, y = middle[:, 0, None], middle[:, 1, None]
+    crosses = (points[:, 1] > y) != (after[:, 1] > y)
+    with numpy.errstate(divide="ignore", invalid="ignore"):
+        side = points[:, 0] + (y - points[:, 1]) * (after[:, 0] - points[:, 0]) / (after[:, 1] - points[:, 1])
+    room = (crosses & (x < side)).sum(axis=1) % 2 == 1
+    for left, right, (low, high) in ways:
+        room |= (middle[:, 0] > left) & (middle[:, 0] < right) & (middle[:, 1] > low) & (middle[:, 1] < high)
+    # ... and not in a wall.
+    a, t = points[solid], along[solid]
+    far = numpy.linalg.norm((after - points)[solid], axis=1)
+    to = middle[:, None] - a
+    by = (to * t).sum(axis=2)
+    beside = (by > 0) & (by < far)
+    to -= numpy.clip(by, 0, far)[..., None] * t
+    # The circles around corners are drawn with 32 sides.
+    room &= (numpy.linalg.norm(to, axis=2) > numpy.where(beside, 0.9999, 0.995) * walls[solid]).all(axis=1)
+    then = {}
+    for f in faces[room]:
+        for a, b in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0])):
+            if a in then.get(b, ()):
+                then[b].remove(a)
+            else:
+                then.setdefault(a, []).append(b)
+    insides = []
+    while any(then.values()):
+        loop = [next(k for k, v in then.items() if v)]
+        while then.get(loop[-1]):
+            loop.append(then[loop[-1]].pop())
+        p = at[loop[:-1]]
+        p[p[:, 0] < 1e-6, 0] = 0
+        while True:  # without points in the middle of a line
+            b, c = p - numpy.roll(p, 1, axis=0), numpy.roll(p, -1, axis=0) - p
+            bend = abs(b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0]) > 1e-4 * numpy.linalg.norm(b, axis=1) * numpy.linalg.norm(c, axis=1)
+            if bend.all() or len(p) < 4:
+                break
+            p = p[[i for i in range(len(p)) if bend[i] or i and not bend[i - 1]]] if not bend.any() else p[bend]
+        q = numpy.roll(p, -1, axis=0)
+        if len(p) < 3 or abs((p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]).sum()) < 0.02 * wall * wall:
+            continue
+        on = numpy.flatnonzero((p[:, 0] == 0) & (q[:, 0] == 0))
+        p = numpy.roll(p, -int(on[0]) - 1, axis=0) if len(on) else numpy.concatenate([p, p[:1]])
+        data = {**d, "points": (p * size).tolist(), "sides": d.get("sides") or [round_sides("lathe", d)]}
+        insides.append(placed_mesh({**spec, "data": data}, home, s["rot"], s["scale"], 0, slots))
+    return insides
+
+
+def shrunk(me, step, width, own):
+    """The space inside the walls of a shape, sticking out on the open side. None if it can't be found."""
+    wall, floor = step["wall"], step["floor"] or step["wall"]
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.normal_update()
+    bm.faces.ensure_lookup_table()
+    opened, rim = set(), set()
+    if step["open"]:
+        # A side of the world, or else of the shape itself, if it is turned.
+        for to in numpy.eye(3), own:
+            out = Vector(to @ SIDES[step["open"]])
+            far = max(v.co.dot(out) for v in bm.verts)
+            below = [far - min(v.co.dot(out) for v in f.verts) for f in bm.faces]
+            opened = {f.index for f in bm.faces if below[f.index] < 1e-4 and f.normal.dot(out) > 0.9}
+            if opened:
+                break
+        if not opened:
+            bm.free()
+            raise Fail("shell found no flat %s to open; add 'closed', or cut the inside out" % step["open"])
+        # A bevel around the opening is not a wall.
+        rim = {f.index for f in bm.faces if below[f.index] < 1.5 * width and f.normal.dot(out) > 0.02} - opened
+        if not rim:
+            # Where a wall begins almost in line with the open side, like that of a pill, its inner side
+            # would meet the opening far from the edge. There the opening has an edge of its own.
+            edges = [l for f in bm.faces if f.index in opened for l in f.loops if l.link_loop_radial_next.face.index not in opened]
+            if any(l.link_loop_radial_next.face.normal.dot(out) > 0.9 for l in edges):
+                way = way_out(bm, opened, edges, out, far, wall, floor)
+                bm.free()
+                room = shrunk(me, {**step, "open": None}, 0, own)
+                return room and combine(room, way, "UNION")
+    inward = [-wall if f.index in opened else floor if f.normal.z < -0.9 else wall for f in bm.faces]
+    normals = [numpy.array(f.normal, dtype=numpy.float64) for f in bm.faces]
+    inside = None
+    if not rim:
+        # Every corner moves so that each face around it moves in by its wall.
+        moved = {}
+        for v in bm.verts:
+            rows, by = [], []
+            for f in v.link_faces:
+                if all(abs(normals[f.index] - r).max() > 1e-3 for r in rows):
+                    rows.append(normals[f.index])
+                    by.append(-inward[f.index])
+            moved[v] = numpy.array(v.co, dtype=numpy.float64) + numpy.linalg.lstsq(numpy.array(rows), numpy.array(by), rcond=1e-3)[0]
+        old = [f.normal.copy() for f in bm.faces]
+        sizes = [e.calc_length() for e in bm.edges]
+        for v, p in moved.items():
+            v.co = p
+        bm.normal_update()
+        # Faces that turned over or ran into each other mean that something is thinner than two walls.
+        if all(f.normal.dot(n) > 0.9 for f, n in zip(bm.faces, old)) and all(e.calc_length() > 0.02 * s for e, s in zip(bm.edges, sizes)):
+            inside = bpy.data.meshes.new("inside")
+            bm.to_mesh(inside)
+            put_coords(inside, coords(inside))
+            if pierced(inside):
+                bpy.data.meshes.remove(inside)
+                inside = None
+        bm.free()
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.normal_update()
+    if inside is None and all(len(e.link_faces) == 2 and e.calc_face_angle_signed(0) > -0.01 for e in bm.edges):
+        planes = {}
+        for f, n, by in zip(bm.faces, normals, inward):
+            if f.index not in rim:
+                planes[tuple(numpy.round(n, 3))] = (n, float(n @ numpy.array(f.verts[0].co, dtype=numpy.float64)) - by)
+        inside = between(list(planes.values()), box(coords(me)))
+        if inside is None:
+            bm.free()
+            raise Fail("a wall of %s leaves no room inside" % short(wall))
+    bm.free()
+    if inside is not None:
+        inside.polygons.foreach_set("material_index", [0] * len(inside.polygons))
+        if not is_closed(inside):
+            bpy.data.meshes.remove(inside)
+            inside = None
+    return inside
+
+
+def way_out(bm, opened, edges, out, far, wall, floor):
+    """What leads from a hollow through the open faces to the outside. `edges` are the loops around them."""
+    out, planes = numpy.array(out, dtype=numpy.float64), {}
+    for l in edges:
+        a, b = (numpy.array(v.co, dtype=numpy.float64) for v in (l.vert, l.link_loop_next.vert))
+        n = numpy.array(l.link_loop_radial_next.face.normal, dtype=numpy.float64)
+        thick = floor if n[2] < -0.9 else wall
+        if n @ out > 0.9:
+            n = numpy.cross(b - a, out)  # straight in from the edge
+            n /= numpy.linalg.norm(n)
+        for v in l.vert, l.link_loop_next.vert:
+            planes.setdefault(v, []).append((n, n @ a - thick))
+    hole = bmesh.new()
+
+    def put(v, height):
+        each = [(out, far + height), *planes.get(v, [])]
+        rows, p = numpy.array([n for n, _ in each]), numpy.array(v.co, dtype=numpy.float64)
+        return hole.verts.new(p + numpy.linalg.lstsq(rows, numpy.array([d for _, d in each]) - rows @ p, rcond=1e-3)[0])
+
+    faces = [f for f in bm.faces if f.index in opened]
+    corners = list({v: 0 for f in faces for v in f.verts})
+    high, low = ({v: put(v, h) for v in corners} for h in (wall, -1.05 * max(wall, floor)))
+    for f in faces:
+        hole.faces.new([high[v] for v in f.verts])
+        hole.faces.new([low[v] for v in reversed(f.verts)])
+    for l in edges:
+        a, b = l.vert, l.link_loop_next.vert
+        hole.faces.new([low[a], low[b], high[b], high[a]])
+    me = bpy.data.meshes.new("way out")
+    hole.to_mesh(me)
+    hole.free()
+    put_coords(me, coords(me))
+    if not is_closed(me) or volume(me) <= 0 or pierced(me):
+        raise Fail("a wall of %s leaves no opening" % short(wall))
+    return me
+
+
+def pierced(me):
+    """Whether a surface runs through itself."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bm.faces.ensure_lookup_table()
+    tree = BVHTree.FromBMesh(bm)
+    hit = any(not set(bm.faces[a].verts) & set(bm.faces[b].verts) for a, b in tree.overlap(tree))
+    bm.free()
+    return hit
+
+
+def between(planes, b):
+    """The closed shape inside all planes, or None if there is no room."""
+    # Planes and points trade places: around a point inside, the corners of the shape are the faces
+    # of the hull of the points n / distance.
+    middle = deepest(planes, b)
+    if middle is None:
+        return None
+    bm = bmesh.new()
+    for n, d in planes:
+        bm.verts.new(n / (d - n @ middle))
+    hull = bmesh.ops.convex_hull(bm, input=bm.verts)
+    corners = []
+    for f in hull["geom"]:
+        if isinstance(f, bmesh.types.BMFace):
+            rows = numpy.array([v.co for v in f.verts], dtype=numpy.float64)
+            if abs(numpy.linalg.det(rows)) > 1e-12:
+                corners.append(middle + numpy.linalg.solve(rows, numpy.ones(3)))
+    bm.free()
+    bm = bmesh.new()
+    for c in numpy.unique(numpy.round(corners, 6), axis=0):
+        bm.verts.new(c)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.convex_hull(bm, input=bm.verts)
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+    bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(0.05), verts=bm.verts, edges=bm.edges)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("inside")
+    bm.to_mesh(me)
+    bm.free()
+    put_coords(me, coords(me))
+    return me
+
+
+def deepest(planes, b):
+    """A point well inside all planes, or None."""
+    n, d = numpy.array([p[0] for p in planes]), numpy.array([p[1] for p in planes])
+    p, best, depth = (b[0] + b[1]) / 2, None, 1e-5
+    step = float((b[1] - b[0]).max()) / 4
+    for _ in range(400):
+        room = d - n @ p
+        i = int(room.argmin())
+        if room[i] > depth:
+            best, depth = p.copy(), float(room[i])
+        p = p - n[i] * step  # away from the nearest plane
+        step *= 0.97
+    return best
+
+
+NOTES = []
+GONE = set()  # names of copies that are part of the first one now
+
+
+def note(spec, msg):
+    NOTES.append({"line": spec["line"], "msg": msg})
+
+
+def facts(me):
+    """What can be checked without a picture: closed or not, pieces, hollows in them, holes through them, volume."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.verts.index_update()
+    part, pieces = [-1] * len(bm.verts), 0
+    for v in bm.verts:
+        if part[v.index] >= 0:
+            continue
+        todo = [v]
+        part[v.index] = pieces
+        while todo:
+            for e in todo.pop().link_edges:
+                for w in e.verts:
+                    if part[w.index] < 0:
+                        part[w.index] = pieces
+                        todo.append(w)
+        pieces += 1
+    open_edges = sum(1 for e in bm.edges if not e.is_manifold)
+    holes = pieces - (len(bm.verts) - len(bm.edges) + len(bm.faces)) // 2
+    # The skin of a hollow faces inward, so its volume is negative.
+    volume = [0.0] * pieces
+    for tri in bm.calc_loop_triangles():
+        a, b, c = (loop.vert.co for loop in tri)
+        volume[part[tri[0].vert.index]] += a.dot(b.cross(c)) / 6
+    hollows = 0 if open_edges else sum(1 for v in volume if v < 0)
+    out = {"pieces": pieces - hollows, "hollows": hollows, "open_edges": open_edges, "holes": holes, "volume": sum(volume)}
+    bm.free()
+    return out
+
+
 # ------------------------------------------------------------ objects
-
-
-def set_transform(ob, c):
-    ob.location = c["at"]
-    ob.rotation_euler = [math.radians(a) for a in c["rot"]]
-    ob.scale = c["scale"]
 
 
 def world_bottom(ob, deps):
@@ -1164,10 +2543,10 @@ def world_bottom(ob, deps):
     return min((ob.matrix_world @ Vector(c)).z for c in ev.bound_box)
 
 
-def drop_on(ob, target, deps):
-    """Moves an object up or down so it rests on a height or on another object."""
+def surface(ob, target, deps):
+    """The height of a surface under an object: a number, or another object's top."""
     if isinstance(target, (int, float)):
-        top = target
+        return target
     else:
         t = bpy.data.objects[target]
         ev = t.evaluated_get(deps)
@@ -1180,8 +2559,37 @@ def drop_on(ob, target, deps):
             hit, co, _, _ = ev.ray_cast(inv @ start, (inv.to_3x3() @ Vector((0, 0, -1))).normalized())
             if hit:
                 top = (t.matrix_world @ co).z
-    # `at` z on top of that is extra height.
-    ob.location.z += top + ob.location.z - world_bottom(ob, deps)
+        return top
+
+
+def drop_on(ob, spec, place, deps):
+    """Moves an object up or down so it rests on a height or on another object."""
+    steps = spec["solid"]["steps"] if spec.get("solid") else []
+    zero = ob.matrix_world.translation.z - place["at"][2]
+    if spec.get("lifted"):
+        low = zero  # a height that is given counts from there
+    elif "rest" not in spec and any(st["op"] not in ("bevel", "shell", "noise") for st in steps):
+        # So do the heights in the steps: the first shape stands there, whatever they did to it.
+        low = zero + (spec["first"] @ numpy.array(ob.matrix_world.to_3x3())[2]).min()
+    else:
+        # Copies can be a step apart, like a stack of plates.
+        low = world_bottom(ob, deps) - (0 if "given" in spec else place["at"][2])
+    up = Vector((0, 0, surface(ob, spec.get("rest", spec.get("on")), deps) - low))
+    if ob.parent:
+        up = (ob.parent.matrix_world @ ob.matrix_parent_inverse).to_3x3().inverted_safe() @ up
+    ob.location += up
+
+
+def sunk(made):
+    """Tells when a copy went into the floor that the original stands on."""
+    told, deps = set(), bpy.context.evaluated_depsgraph_get()
+    for s, c, ob in made:
+        if s["kind"] != "copy" or s["line"] in told or c["at"][2] or ob.parent or ob.type != "MESH" or "on" in s or "rest" in s:
+            continue
+        src = bpy.data.objects.get(s["data"]["of"])
+        if src and not src.parent and src.location.z > 1e-3 and abs(world_bottom(src, deps)) < 1e-3 and world_bottom(ob, deps) < -1e-3:
+            told.add(s["line"])
+            note(s, "it goes into the floor: 'at' is the middle of the first shape of %s, at height %s; leave out Z to have the copy as high" % (src.name, short(src.location.z)))
 
 
 def aim_at(ob, target):
@@ -1204,10 +2612,22 @@ def fcurves_of(id_data):
     return act.layers[0].strips[0].channelbag(ad.action_slot).fcurves
 
 
+PATHS = {"at": "location", "rot": "rotation_euler", "scale": "scale"}
+
+
+def keyed(id_data, path):
+    """The curves that animate a property."""
+    if not (id_data.animation_data and id_data.animation_data.action):
+        return []
+    try:
+        return [fc for fc in fcurves_of(id_data) if fc.data_path == path]
+    except (AttributeError, IndexError):
+        return []  # an action without anything for this object
+
+
 def animate(ob, channels):
-    names = {"at": "location", "rot": "rotation_euler", "scale": "scale"}
     for ch in channels:
-        path = names.get(ch["path"], ch["path"])
+        path = PATHS.get(ch["path"], ch["path"])
         head, _, last = path.rpartition(".")
         owner = ob.path_resolve(head) if head else ob
         prop = owner.bl_rna.properties.get(last)
@@ -1215,6 +2635,8 @@ def animate(ob, channels):
             raise Fail("no property '%s' to animate" % ch["path"])
         root = owner.id_data
         where = owner.path_from_id(last) if owner != root else last
+        for fc in keyed(root, where):
+            fcurves_of(root).remove(fc)
         for frame, v in ch["keys"]:
             setattr(owner, last, coerce(prop, v))
             owner.keyframe_insert(last, frame=frame)
@@ -1229,17 +2651,47 @@ def animate(ob, channels):
             fc.update()
 
 
+def common(ob, spec, old=False):
+    """What a line says after the shape: modifiers, constraints, properties."""
+    for m in spec.get("mods", []):
+        add_modifier(ob, m, old)
+    for m in spec.get("constraints", []):
+        add_constraint(ob, m, old)
+    for k, v in spec.get("props", {}).items():
+        x = plain(v)
+        if isinstance(x, float) and x.is_integer():
+            x = int(x)
+        ob[k] = list(x) if isinstance(x, tuple) else x
+    for k, v in spec.get("set", {}).items():
+        set_path(ob, k, v)
+
+
 def build_objects(scene, specs, colls):
     made = []
     datas = {}
 
-    def add(spec, get_data):
-        coll = colls[spec["collection"]] if spec["collection"] is not None else scene.collection
+    def add(spec, get_data, src=None, like=False):
+        parent = bpy.data.objects.get(spec["copies"][0]["parent"] or "") if spec["copies"] else None
+        # In a file, a copy goes where the original is, and a child where its parent is.
+        near = next((ob.users_collection[0] for ob in (src, parent) if EDIT and ob and ob.users_collection), scene.collection)
+        coll = near if spec["collection"] is None else colls[spec["collection"]]
         data = get_data()
+        if spec.get("level") and not (like and (src.parent.name if src.parent else None) != spec["copies"][0]["parent"]):
+            for c in spec["copies"]:
+                c["at"][2] += src.location.z
         for c in spec["copies"]:
-            ob = bpy.data.objects.new(c["name"], data)
+            if c["parent"] in GONE:
+                GONE.add(c["name"])
+                continue
+            ob = src.copy() if like else bpy.data.objects.new(c["name"], data)
+            if like:
+                ob.name, ob.parent = c["name"], None
             coll.objects.link(ob)
-            set_transform(ob, c)
+            ob.location = c["at"]
+            # A copy is turned and scaled like the original, unless the line says how.
+            turned, scaled = spec.get("wrote", (True, True)) if src else (True, True)
+            ob.rotation_euler = [math.radians(a) for a in c["rot"]] if turned else src.rotation_euler
+            ob.scale = c["scale"] if scaled else src.scale
             made.append((spec, c, ob))
 
     for spec in (s for s in specs if s["kind"] != "copy"):
@@ -1250,83 +2702,408 @@ def build_objects(scene, specs, colls):
             src = bpy.data.objects.get(spec["data"]["of"])
             if src is None:
                 raise Fail("can't copy '%s'; it is a copy itself or failed to build" % spec["data"]["of"])
-            add(spec, lambda: src.data)
+            add(spec, lambda: src.data, src, not any(ob == src for _, _, ob in made))
 
-    first = {}
+    first, own = {}, {}
     for spec, c, ob in made:
         first.setdefault(spec["name"], (spec, ob))
         if c["parent"]:
             ob.parent = bpy.data.objects.get(c["parent"])
+            if EDIT and ob.parent.type == "MESH" and c["parent"] not in {o.name for _, _, o in made}:
+                # A wall in a file is often a stretched cube; what hangs on it is not stretched.
+                ob.matrix_parent_inverse = Matrix.Diagonal([1 / s if s else 1 for s in ob.parent.scale]).to_4x4()
     for spec, c, ob in made:
         with at_line(spec["line"]):
             d = spec["data"]
             if spec["kind"] == "empty":
-                ob.empty_display_size = d.get("size", [1])[0]
-                if "display" in d:
-                    ob.empty_display_type = d["display"].upper()
-                if "instancing" in d:
-                    ob.instance_type = "COLLECTION"
-                    ob.instance_collection = bpy.data.collections[d["instancing"]]
+                set_empty(ob, {"size": [1], **d})
             if "dof" in d:
-                ob.data.dof.use_dof = True
-                ob.data.dof.focus_object = bpy.data.objects[d["dof"][0]]
-                ob.data.dof.aperture_fstop = d["dof"][1]
+                set_data(ob.data, {"dof": d["dof"]})
             src = first.get(d["of"], (spec,))[0] if spec["kind"] == "copy" else spec
             if ob.data is not None and hasattr(ob.data, "materials") and spec["kind"] != "copy" and not datas.get(ob.data.name_full):
                 datas[ob.data.name_full] = True
                 for m in spec.get("mats", []):
-                    mat = quick_material(m["name"], m["color"]) if "color" in m else bpy.data.materials.get(m["name"])
-                    ob.data.materials.append(mat)
+                    ob.data.materials.append(material(m))
             elif spec["kind"] == "copy" and "mats" in spec:
-                # A copy shares its mesh, so its own materials go on the object.
-                for i, m in enumerate(spec["mats"][: len(ob.material_slots)]):
-                    ob.material_slots[i].link = "OBJECT"
-                    ob.material_slots[i].material = (
-                        quick_material(m["name"], m["color"]) if "color" in m else bpy.data.materials.get(m["name"]))
-                if len(spec["mats"]) > len(ob.material_slots):
-                    raise Fail("'%s' has %d material slots, so a copy can't have more" % (d["of"], len(ob.material_slots)))
+                # A copy shares its mesh, so its own materials go on the object, or on another mesh if that one has too few slots.
+                if hasattr(ob.data, "materials") and len(spec["mats"]) > len(ob.data.materials):
+                    if spec["line"] not in own:
+                        own[spec["line"]] = ob.data.copy()
+                        own[spec["line"]].materials.clear()
+                        for m in spec["mats"]:
+                            own[spec["line"]].materials.append(material(m))
+                    ob.data = own[spec["line"]]
+                else:
+                    for slot, m in zip(ob.material_slots, spec["mats"]):
+                        slot.link = "OBJECT"
+                        slot.material = material(m)
+            in_turn(ob, spec, c)
             # Flames and lamps usually have a light inside, which their own surface would block.
             slots = getattr(ob, "material_slots", ())
             if len(slots) and all(s.material and s.material.name in GLOWING for s in slots):
                 ob.visible_shadow = False
             # A copy looks like the original, modifiers included.
-            for m in src.get("mods", []) + (spec.get("mods", []) if src is not spec else []):
+            for m in src.get("mods", []) if src is not spec else []:
                 add_modifier(ob, m)
-            for m in spec.get("constraints", []):
-                add_constraint(ob, m)
-            for k, v in spec.get("props", {}).items():
-                x = plain(v)
-                if isinstance(x, float) and x.is_integer():
-                    x = int(x)
-                ob[k] = list(x) if isinstance(x, tuple) else x
-            for k, v in spec.get("set", {}).items():
-                set_path(ob, k, v)
+            common(ob, spec)
     return made
+
+
+def in_turn(ob, spec, c):
+    """`#c33/#3a6`: copies share a mesh, so the materials of the second turn go on the objects."""
+    if "turns" not in spec:
+        return
+    if len(spec["copies"]) < 2 and not c.get("turn"):
+        note(spec, "one object takes only the first of the colors in turn")
+    mine = spec["turns"][c.get("turn", 0) % len(spec["turns"])]
+    for slot, m, usual in zip(ob.material_slots, mine, spec["mats"]):
+        if m != usual:
+            slot.link = "OBJECT"
+            slot.material = material(m)
+
+
+def set_empty(ob, d):
+    if "size" in d:
+        ob.empty_display_size = d["size"][0]
+    if "display" in d:
+        ob.empty_display_type = d["display"].upper()
+    if "instancing" in d:
+        ob.instance_type = "COLLECTION"
+        ob.instance_collection = bpy.data.collections[d["instancing"]]
+
+
+# ------------------------------------------------------------ changes to a file
+
+EDIT = False  # whether the text changes a file
+REPLACED = {}  # objects that are deleted once the new ones with their names are there
+LOST = {}  # whether the camera of the scene was deleted
+
+
+def hang(ob, parent=None):
+    """Gives an object another parent, or none, without moving it."""
+    above = Matrix()  # what its own location, rotation and scale are in
+    if ob.parent and ob.parent_type == "OBJECT":
+        above = ob.parent.matrix_world @ ob.matrix_parent_inverse
+    elif ob.parent:
+        above = ob.matrix_world @ ob.matrix_basis.inverted_safe()
+    ob.parent, ob.parent_type, ob.parent_bone = parent, "OBJECT", ""
+    if parent:
+        ob.matrix_parent_inverse = parent.matrix_world.inverted_safe() @ above
+    elif above != Matrix():
+        ob.matrix_basis = above @ ob.matrix_basis
+
+
+def delete(specs, plan):
+    """`- Name`: objects, collections with what is in them, materials. Children stay where they are."""
+    again = {c["name"] for s in plan["objects"] for c in s["copies"]}
+    doomed = Counter(bpy.data.objects[n].data for s in specs for n in s.get("names", []))
+    for data, n in doomed.items():
+        if data is not None and data.users == n and not data.use_fake_user and not data.library:
+            data.name = "replaced " + data.name
+    for spec in specs:
+        with at_line(spec["line"]):
+            if "material" in spec:
+                bpy.data.materials.remove(bpy.data.materials[spec["material"]])
+                continue
+            for name in spec["names"]:
+                ob = bpy.data.objects[name]
+                if name in again:
+                    ob.name = "replaced " + name
+                    REPLACED[name] = ob
+                    continue
+                for child in ob.children:
+                    hang(child)
+                LOST["camera"] = LOST.get("camera") or ob == bpy.context.scene.camera
+                bpy.data.objects.remove(ob)
+            coll = bpy.data.collections.get(spec["collection"] or "")
+            if coll and coll.name not in [c["name"] for c in plan["collections"]]:
+                for c in [*coll.children_recursive, coll]:
+                    bpy.data.collections.remove(c)
+
+
+def take_places(made):
+    """What was about a replaced object is about the new one: its place in the file, its children, what points to it.
+    Returns the children with the place each one had."""
+    kept = []
+    for spec, c, ob in made:
+        old = REPLACED.pop(c["name"], None)
+        if old is None:
+            continue
+        kept += [(child, child.matrix_world.copy()) for child in old.children]
+        if spec["collection"] is None:
+            for coll in ob.users_collection:
+                coll.objects.unlink(ob)
+            for coll in old.users_collection:
+                coll.objects.link(ob)
+        if not c["parent"] and old.parent:
+            ob.parent, ob.matrix_parent_inverse = old.parent, old.matrix_parent_inverse
+        if "mats" not in spec and spec["kind"] != "copy" and hasattr(ob.data, "materials") and hasattr(old.data, "materials"):
+            for m in old.data.materials:
+                ob.data.materials.append(m)
+        for coll in old.users_collection:
+            coll.objects.unlink(old)
+        old.user_remap(ob)
+        bpy.data.objects.remove(old)
+    for old in REPLACED.values():
+        for child in old.children:
+            hang(child)
+        bpy.data.objects.remove(old)
+    REPLACED.clear()
+    return kept
+
+
+def put_back(kept, changed):
+    """Children of a replaced object stay where they were, wherever the new one is."""
+    bpy.context.view_layer.update()
+    for child, world in kept:
+        if child.name not in changed and child.parent:
+            child.matrix_parent_inverse = child.parent.matrix_world.inverted_safe() @ world @ child.matrix_basis.inverted_safe()
+    bpy.context.view_layer.update()
+
+
+def own_data(ob, targets, copied):
+    """The data of an object, apart from that of objects the line isn't about."""
+    data = ob.data
+    if any(o.data == data and o.name not in targets for o in bpy.data.objects):
+        if data.name not in copied:
+            copied[data.name] = data.copy()
+        ob.data = copied[data.name]
+    return ob.data
+
+
+def paint(ob, mats, targets, copied, alone=False):
+    """Replaces the materials of an object in the file. `alone`: not those of others that have the same mesh."""
+    if not hasattr(ob.data, "materials"):
+        raise Fail("%s has no materials" % a_kind(ob))
+    mats = [material(m) for m in mats]
+    data = ob.data
+    alone = alone and data.users > 1
+    while alone and len(data.materials) < len(mats):
+        data.materials.append(None)
+    if mats and (alone or any(o.data == data and o.name not in targets for o in bpy.data.objects)):
+        # Others use the same mesh: the materials go on this object only, or on another mesh if that one has too few slots.
+        if len(data.materials) >= len(mats):
+            for i, slot in enumerate(ob.material_slots):
+                slot.link = "OBJECT"
+                slot.material = mats[min(i, len(mats) - 1)]
+            return
+        data = own_data(ob, targets, copied)
+    index = None
+    if ob.type == "MESH":
+        index = numpy.empty(len(data.polygons), dtype=numpy.int32)
+        data.polygons.foreach_get("material_index", index)
+    for slot in ob.material_slots:
+        slot.link = "DATA"
+    data.materials.clear()
+    for m in mats:
+        data.materials.append(m)
+    if index is not None:
+        data.polygons.foreach_set("material_index", numpy.minimum(index, max(len(mats) - 1, 0)))
+
+
+def resize(ob, size, targets, copied):
+    """Gives an object this size before its modifiers."""
+    mesh = ob.type == "MESH" and not ob.data.shape_keys
+    b = box(coords(ob.data)) if mesh else numpy.array([ob.bound_box[0], ob.bound_box[6]])
+    now = (b[1] - b[0]) * numpy.abs(numpy.array(ob.scale))
+    if now.max() <= 0:
+        raise Fail("it has no size that could be changed")
+    if len(size) == 1:
+        f = numpy.full(3, size[0] / now.max())
+    else:
+        f = numpy.array([v / n if n > 1e-9 else 1 for v, n in zip([*size, now[2]], now)])
+    if not mesh:
+        ob.scale = [s * a for s, a in zip(ob.scale, f)]
+        return
+    # The mesh itself, so that a bevel stays as wide on all sides.
+    me = own_data(ob, targets, copied)
+    if me.name not in copied.setdefault("sized", set()):
+        copied["sized"].add(me.name)
+        put_coords(me, coords(me) * f)
+
+
+def carve(ob, spec, targets, copied):
+    """Steps on a mesh that is in the file, in the coordinates its `at` is in."""
+    if ob.type != "MESH":
+        raise Fail("only a mesh can be cut, added to or beveled; '%s' is %s" % (ob.name, a_kind(ob)))
+    if ob.data.shape_keys:
+        raise Fail("'%s' has shape keys, which steps would break" % ob.name)
+    mats = spec.get("mats", [])
+    if mats and mats[0] is not None:
+        paint(ob, mats[:1], targets, copied)
+    me = own_data(ob, targets, copied)
+    if me.name in copied.setdefault("carved", set()):
+        return  # another object with this mesh had its steps already
+    copied["carved"].add(me.name)
+    if not is_closed(me) and any(st["op"] != "noise" for st in spec["solid"]["steps"]):
+        note(spec, "'%s' is not a closed shape, so look at the result" % ob.name)
+    first = max(len(me.materials), 1)
+    for st in spec["solid"]["steps"]:
+        if st.get("slot"):
+            st["slot"] += first - 1
+    part = me.copy()
+    part.transform(ob.matrix_basis)
+    if ob.matrix_basis.determinant() < 0:
+        part.flip_normals()
+    own = numpy.array(ob.matrix_basis.to_3x3().normalized())
+    part = run_steps(spec, part, numpy.array(ob.location, dtype=numpy.float64), first + len(mats[1:]), own)
+    part.transform(ob.matrix_basis.inverted())
+    if ob.matrix_basis.determinant() < 0:
+        part.flip_normals()
+    bm = bmesh.new()
+    bm.from_mesh(part)
+    bm.to_mesh(me)
+    bm.free()
+    bpy.data.meshes.remove(part)
+    for m in mats[1:]:
+        while len(me.materials) < first:
+            me.materials.append(None)
+        me.materials.append(material(m))
+        first += 1
+
+
+def change(ob, spec, place, colls, targets, copied):
+    """Applies a line to one object that is in the file."""
+    d = spec["data"]
+    if "parent" in spec or spec.get("no_parent"):
+        parent = bpy.data.objects.get(spec.get("parent", ""))
+        up = parent
+        while up is not None:
+            if up == ob:
+                raise Fail("'%s' can't be a child of what is inside it" % ob.name)
+            up = up.parent
+        if parent != ob.parent:
+            hang(ob, parent)
+    for i in range(3):
+        ob.location[i] = place["at"][i] + (0 if spec["given"][i] else ob.location[i])
+    written = {"location": any(spec["given"]) or any(spec["move"]), "rotation_euler": spec["wrote"][0], "scale": spec["wrote"][1]}
+    for path in (p for p, w in written.items() if w):
+        if keyed(ob, path) and not any(PATHS.get(ch["path"]) == path for ch in spec.get("keys", [])):
+            short = next(k for k, v in PATHS.items() if v == path)
+            note(spec, "'%s' is animated: its keys for '%s' win over this; change them with | keys %s 1:(0, 0, 0) ..." % (ob.name, short, short))
+    if spec["wrote"][0]:
+        rot = Euler([math.radians(a) for a in place["rot"]])
+        if ob.rotation_mode == "QUATERNION":
+            ob.rotation_quaternion = rot.to_quaternion()
+        elif ob.rotation_mode == "AXIS_ANGLE":
+            axis, angle = rot.to_quaternion().to_axis_angle()
+            ob.rotation_axis_angle = (angle, *axis)
+        else:
+            ob.rotation_euler = rot
+    if spec["wrote"][1]:
+        ob.scale = place["scale"]
+    if ob.type == "EMPTY":
+        set_empty(ob, d)
+    elif "size" in d and ob.type not in ("LIGHT", "FONT"):
+        resize(ob, d["size"], targets, copied)
+    if ob.data is not None and set(d) - {"size", "fit"} or ob.type in ("LIGHT", "FONT") and "size" in d:
+        data = own_data(ob, targets, copied)
+        if "light" in d and data.type != d["light"].upper():
+            data.type = d["light"].upper()
+            data = ob.data  # an area light is of another class than a sun
+        set_data(data, d)
+    if spec["solid"]:
+        carve(ob, spec, targets, copied)
+    elif "turns" in spec:
+        paint(ob, spec["turns"][place["turn"] % len(spec["turns"])], targets, copied, True)
+    elif "mats" in spec:
+        paint(ob, spec["mats"], targets, copied)
+    take_off(ob.modifiers, spec.get("no_mods", []), bpy.types.Modifier, MOD_TYPES, "modifier", spec["by_pattern"])
+    take_off(ob.constraints, spec.get("no_constraints", []), bpy.types.Constraint, CON_TYPES, "constraint", spec["by_pattern"])
+    common(ob, spec, True)
+    if spec.get("visible"):
+        ob.hide_render = ob.hide_viewport = False
+        ob.hide_set(False)
+    if spec["collection"] is not None and ob.name not in colls[spec["collection"]].objects:
+        for coll in ob.users_collection:
+            coll.objects.unlink(ob)
+        colls[spec["collection"]].objects.link(ob)
+
+
+def change_objects(specs, colls):
+    done = []
+    for spec in specs:
+        targets, copied, failed = {c["name"] for c in spec["copies"]}, {}, []
+        with at_line(spec["line"]):
+            for i, c in enumerate(spec["copies"]):
+                ob = bpy.data.objects[c["name"]]
+                try:
+                    change(ob, spec, {**c, "turn": i}, colls, targets, copied)
+                    done.append(({**spec, "name": ob.name, "copies": [c]}, c, ob))
+                except Fail as e:
+                    # A pattern may find things that can't have this, like a light among the furniture.
+                    if not spec["by_pattern"]:
+                        raise
+                    failed.append((ob.name, e))
+            if failed and len(failed) == len(spec["copies"]):
+                raise failed[0][1]
+            for name, e in failed:
+                note(spec, "%s: %s" % (name, e))
+    return done
+
+
+def rename(changed):
+    for spec, _, ob in changed:
+        if "rename" in spec:
+            with at_line(spec["line"]):
+                if spec["rename"] in bpy.data.objects:
+                    raise Fail("the file already has '%s'" % spec["rename"])
+                if ob.data is not None and ob.data.name == ob.name:
+                    ob.data.name = spec["rename"]
+                ob.name = spec["rename"]
 
 
 def settle(made):
     """Placement that depends on other objects: `on`, then `aim`."""
     layer = bpy.context.view_layer
     layer.update()
-    todo = [(s, ob) for s, _, ob in made if "on" in s]
-    waiting = {s["name"] for s, _ in todo}
+    todo = [(s, c, ob) for s, c, ob in made if "on" in s or "rest" in s]
+    waiting = {s["name"] for s, _, _ in todo}
     while todo:
-        ready = [(s, ob) for s, ob in todo if s["on"] not in waiting]
+        ready = [t for t in todo if t[0].get("rest", t[0].get("on")) not in waiting]
         if not ready:
             ERRORS.append({"line": todo[0][0]["line"], "msg": "'on' goes in a circle"})
             return
         deps = bpy.context.evaluated_depsgraph_get()
-        for s, ob in ready:
+        for s, c, ob in ready:
             with at_line(s["line"]):
-                drop_on(ob, s["on"], deps)
+                drop_on(ob, s, c, deps)
         layer.update()
         todo = [t for t in todo if t not in ready]
-        waiting = {s["name"] for s, _ in todo}
+        waiting = {s["name"] for s, _, _ in todo}
+    sunk(made)
     for s, _, ob in made:
-        if "aim" in s:
+        if "aim" in s and not s["data"].get("fit"):
             with at_line(s["line"]):
                 aim_at(ob, s["aim"])
     layer.update()
+
+
+def frame_all(cam, made, spec, place):
+    """Places a camera that has no `at` so that it sees what it aims at, or all shapes but the ground."""
+    scene, deps = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
+    # One that is in the file keeps its direction.
+    if not any(place["rot"]) and "wrote" not in spec:
+        cam.rotation_euler = Euler((math.radians(68), 0, math.radians(28)))
+    target = spec.get("aim") if isinstance(spec.get("aim"), str) else None
+
+    def inside(ob):
+        return ob is not None and (ob.name == target or inside(ob.parent))
+
+    solid = [(s, ob) for s, _, ob in made if ob.type in ("MESH", "FONT", "CURVE") and not s.get("hidden")]
+    ground = ("plane", "grid", "circle")
+    shown = [ob for _, ob in solid if inside(ob)] or [ob for s, ob in solid if s["kind"] not in ground] or [ob for _, ob in solid]
+    if shown:
+        bpy.context.view_layer.update()
+        pts = [ob.matrix_world @ Vector(c) for ob in shown for c in ob.evaluated_get(deps).bound_box]
+        co, size = cam.camera_fit_coords(deps, [x for p in pts for x in p])
+        back = cam.matrix_world.to_3x3() @ Vector((0, 0, 1))
+        middle = sum(pts, Vector()) / len(pts)
+        cam.location = co + back * 0.2 * (co - middle).length
+        if cam.data.type == "ORTHO":
+            cam.data.ortho_scale = size * 1.1
+        cam.data.clip_end = max(cam.data.clip_end, 10 * (co - middle).length)
+    bpy.context.view_layer.update()
 
 
 def set_flags(made):
@@ -1357,7 +3134,7 @@ def make_scene(scene, spec, made):
         scene.name = spec["name"]
     if "frames" in spec:
         scene.frame_start, scene.frame_end = spec["frames"]
-    else:
+    elif not EDIT:
         last = [k[0] for s, _, _ in made for ch in s.get("keys", []) for k in ch["keys"]]
         if last:
             scene.frame_start, scene.frame_end = 1, int(max(last))
@@ -1372,6 +3149,11 @@ def make_scene(scene, spec, made):
         engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
         eevee = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in engines else "BLENDER_EEVEE"
         r.engine = {"EEVEE": eevee, "Cycles": "CYCLES", "Workbench": "BLENDER_WORKBENCH"}[spec["engine"]]
+        if r.engine == "CYCLES" and not EDIT:
+            # Enough to see through ice in a full glass. Light that falls through glass is in its material.
+            c = scene.cycles
+            c.max_bounces = c.transmission_bounces = c.transparent_max_bounces = 24
+            c.caustics_refractive = not any(m.node_tree and m.node_tree.nodes.get("Light through") for m in bpy.data.materials)
     if "samples" in spec:
         if r.engine == "CYCLES":
             scene.cycles.samples = int(spec["samples"])
@@ -1391,14 +3173,23 @@ def make_scene(scene, spec, made):
     cams = [ob for _, _, ob in made if ob.type == "CAMERA"]
     if "camera" in spec:
         scene.camera = bpy.data.objects.get(spec["camera"])
-    elif cams:
-        scene.camera = cams[0]
+    elif scene.camera is None and (cams or LOST.get("camera")):
+        # After `- Camera`, the scene looks through another one, if there is one.
+        scene.camera = next((ob for ob in (*cams, *scene.objects) if ob.type == "CAMERA"), None)
 
 
 def build(plan, scene):
+    bpy.context.view_layer.update()
+    delete(plan["deletes"], plan)
     for spec in plan["node_groups"]:
         with at_line(spec["line"]):
+            old = bpy.data.node_groups.get(spec["name"])
+            if old:
+                old.name = "replaced " + spec["name"]
             tree = bpy.data.node_groups.new(spec["name"], "ShaderNodeTree" if spec["kind"] == "shader" else "GeometryNodeTree")
+            if old:
+                old.user_remap(tree)
+                bpy.data.node_groups.remove(old)
             make_interface(tree, spec.get("in", []), "INPUT")
             make_interface(tree, spec.get("out", []), "OUTPUT")
             if spec["kind"] != "shader":
@@ -1419,20 +3210,37 @@ def build(plan, scene):
             make_world(scene, plan["world"])
     colls = []
     for spec in plan["collections"]:
-        c = bpy.data.collections.new(spec["name"])
-        (colls[spec["parent"]] if spec["parent"] is not None else scene.collection).children.link(c)
+        c = bpy.data.collections.get(spec["name"])
+        if c is None:
+            c = bpy.data.collections.new(spec["name"])
+            (colls[spec["parent"]] if spec["parent"] is not None else scene.collection).children.link(c)
         colls.append(c)
     made = build_objects(scene, plan["objects"], colls)
+    kept = take_places(made)
+    bpy.context.view_layer.update()
+    made += change_objects(plan["changes"], colls)
+    if BENCH in bpy.data.scenes:
+        bpy.data.scenes.remove(bench())
     if not ERRORS:
         settle(made)
+        put_back(kept, {c["name"] for s in plan["changes"] for c in s["copies"]})
+        lay_grain()
     for s, _, ob in made:
         if "keys" in s:
             with at_line(s["line"]):
                 animate(ob, s["keys"])
     with at_line((plan["scene"] or {}).get("line", 1)):
         make_scene(scene, plan["scene"], made)
-    scene.frame_set(scene.frame_start)
+    if scene.render.engine == "CYCLES" and not ERRORS:
+        deepen()
+    scene.frame_set(scene.frame_current if EDIT else scene.frame_start)
+    for s, c, ob in made:
+        if s["data"].get("fit"):
+            with at_line(s["line"]):
+                others = [({"kind": "plane" if min(o.dimensions) < 1e-4 else "mesh"}, None, o) for o in scene.objects] if EDIT else made
+                frame_all(ob, others, s, c)
     set_flags(made)
+    rename(made)
     for spec, c in zip(plan["collections"], colls):
         lc = layer_collection(bpy.context.view_layer.layer_collection, c.name)
         for f in spec["flags"]:
@@ -1443,9 +3251,10 @@ def build(plan, scene):
             else:
                 setattr(c, f, True)
     # Blender doesn't save what nothing uses; what was written down is wanted.
-    for data in [*bpy.data.materials, *bpy.data.node_groups]:
-        if data.users == 0:
-            data.use_fake_user = True
+    for group, specs in ((bpy.data.materials, plan["materials"]), (bpy.data.node_groups, plan["node_groups"])):
+        for data in filter(None, (group.get(s["name"]) for s in specs)):
+            if data.users == 0:
+                data.use_fake_user = True
     return made
 
 
@@ -1484,21 +3293,32 @@ def preview(scene, path, size, frame=None, camera=None):
     r.resolution_percentage = 100
     # Blender writes the full path of the .blend, user name included, into every picture.
     r.use_stamp_filename = False
+    # A mark by which the next render knows that it may replace this picture.
+    r.use_stamp_note, r.stamp_note_text = True, "blendpeek"
     r.image_settings.file_format = "PNG"
     r.filepath = path
     bpy.ops.render.render(write_still=True)
 
 
 def run(job):
-    """Background mode: start empty, build, save. Writes nothing if there is any problem."""
-    global BASE
-    BASE = job["base"]
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    """Background mode: start empty or with a file, build, save. Writes nothing if there is any problem."""
+    global BASE, EDIT
+    BASE, EDIT = job["base"], bool(job["file"])
+    if EDIT:
+        bpy.ops.wm.open_mainfile(filepath=job["file"], load_ui=True, use_scripts=False)
+        if bpy.context.object and bpy.context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        if bpy.data.version[:2] > bpy.app.version[:2]:
+            newer = ".".join(str(v) for v in bpy.data.version[:2])
+            return {"errors": [{"line": 0, "msg": "the file is from Blender %s, newer than this Blender %s, which would lose things" % (newer, bpy.app.version_string)}]}
+    else:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
+    had = {f for f in [*bpy.data.images, *bpy.data.fonts]}
     made = build(job["plan"], scene)
     if ERRORS:
         return {"errors": ERRORS}
-    files = [f for f in [*bpy.data.images, *bpy.data.fonts] if os.path.isabs(f.filepath)]
+    files = [f for f in [*bpy.data.images, *bpy.data.fonts] if f not in had and os.path.isabs(f.filepath) and not f.filepath.startswith("//")]
     full = {f: f.filepath for f in files}
     for out in job["outputs"]:
         if out.lower().endswith(".blend"):
@@ -1509,13 +3329,55 @@ def run(job):
                     f.filepath = bpy.path.relpath(full[f], start=os.path.dirname(out))
                 except ValueError:
                     f.filepath = full[f]  # on another drive
-            bpy.ops.wm.save_as_mainfile(filepath=out, compress=job["compress"], relative_remap=False)
+            moved = EDIT and os.path.normcase(os.path.dirname(out)) != os.path.normcase(os.path.dirname(job["file"]))
+            bpy.ops.wm.save_as_mainfile(filepath=out, compress=job["compress"], relative_remap=moved)
         else:
             kind = "GLB" if out.lower().endswith(".glb") else "GLTF_SEPARATE"
+            undo = show_plain()
             bpy.ops.export_scene.gltf(filepath=out, export_format=kind, export_apply=True, use_renderable=True)
+            for back in undo:
+                back()
+    found = report(made)
     if job["render"]:
         preview(scene, job["render"], job["render_size"], job["render_frame"], job["render_camera"])
-    return {"errors": [], "objects": len(made)}
+    return {"errors": [], "objects": len(made), "shapes": found, "notes": NOTES}
+
+
+def report(made):
+    """Size and place of each shape, and whether what the steps made is whole: enough to check it without a picture."""
+    deps, seen, out = bpy.context.evaluated_depsgraph_get(), {}, []
+    for spec, c, ob in made:
+        changed = "by_pattern" in spec and not spec["solid"]
+        if changed or ob.type not in ("MESH", "FONT", "CURVE"):
+            continue
+        place = numpy.array(ob.matrix_world.to_3x3()).T, numpy.array(ob.matrix_world.translation)
+        if spec["name"] in seen:
+            # All copies together.
+            one, points = seen[spec["name"]]
+            b = numpy.array(one["box"])
+            b = box(numpy.concatenate([b, points @ place[0] + place[1]]))
+            one["box"] = b.tolist()
+            one["names"].append(ob.name)
+            continue
+        ev = ob.evaluated_get(deps)
+        me = ev.to_mesh()
+        if not len(me.vertices):
+            continue
+        points = coords(me)
+        there = box(points @ place[0] + place[1])
+        one = {"names": [ob.name], "box": there.tolist(), "size": (there[1] - there[0]).tolist()}
+        if hasattr(ob.data, "materials"):
+            one["mats"] = [s.material.name for s in ob.material_slots if s.material]
+        if spec.get("solid") and spec["kind"] not in ("plane", "grid", "circle", "leaf"):
+            one.update(facts(me))
+        if len(points) > 5000:
+            # For many copies the corners have to do.
+            b = box(points)
+            points = numpy.array([[b[i][0], b[j][1], b[k][2]] for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+        seen[spec["name"]] = one, points
+        out.append(one)
+        ev.to_mesh_clear()
+    return out
 
 
 def run_in_open_blender(plan, base):

@@ -22,12 +22,6 @@ const LONG_STEP: u64 = 200_000;
 /// How much of the end of a session log is read to find the chat's size.
 const LOG_TAIL: u64 = 4 << 20;
 
-const BLENDER_TIP: &str = "From the norepeat plugin, for Blender work: use the `blendpeek` command (Bash tool) instead of \
-    writing Python, it takes about a third of the text. To build or render a scene: run `blendpeek syntax` once, create \
-    scene.txt with the Write tool (not through the shell), then run `blendpeek build scene.txt -o scene.blend --render \
-    view.png --force`. Change it with the Edit tool. To look inside a file: `blendpeek FILE.blend`. Use Python only for \
-    what the scene text can't do, such as rigging, sculpting or simulation.";
-
 const HELPER_RULE: &str =
     "You are a helper: your last message is read by the agent that started you, so give it the \
     facts, paths and numbers it asked for, and not the story of the work.";
@@ -445,20 +439,31 @@ fn with_state<T>(dir: &Path, path: &Path, f: impl FnOnce(&mut Seen) -> T) -> Opt
     Some(out)
 }
 
-/// The Blender hint for Codex, which doesn't put the plugin's programs on the path.
-fn codex_tip() -> String {
+/// What a skill says, without its header.
+fn body(skill: &str) -> String {
+    let text = skill.replace('\r', "");
+    text.split_once("\n---")
+        .map_or(text.as_str(), |t| t.1)
+        .trim()
+        .to_string()
+}
+
+/// How to use blendpeek, once Blender comes up: the text of the `blender` skill, so that Claude
+/// needs no turn to load it and there is one place to read and change it.
+fn blender_tip(host: Host) -> String {
+    let about = "From the norepeat plugin, for Blender work. This is its `blender` skill, so don't load that one too.";
+    if host == Host::Claude {
+        return format!("{about}\n\n{}", body(include_str!("../skills/blender/SKILL.md")));
+    }
+    // Codex doesn't put the plugin's programs on the path. The skill says where to look for it,
+    // and here the place is known.
+    let text = body(include_str!("../codex/skills/blender/SKILL.md"));
+    let text = text.split_once("\n\n").map_or(text.as_str(), |t| t.1);
     let exe = std::env::current_exe().ok();
     let name = format!("blendpeek{}", std::env::consts::EXE_SUFFIX);
     let path = exe.as_deref().and_then(Path::parent).map(|d| d.join(name));
     let path = path.map_or("blendpeek".to_string(), |p| p.display().to_string());
-    format!(
-        "From the norepeat plugin, for Blender work: use the blendpeek program instead of writing Python, it takes \
-         about a third of the text. It is not on the path; run it from the shell by its full path: {path} (called \
-         `blendpeek` below). To build or render a scene: run `blendpeek syntax` once, create scene.txt with \
-         apply_patch (not through the shell), then run `blendpeek build scene.txt -o scene.blend --render view.png \
-         --force`. Change it with apply_patch. To look inside a file: `blendpeek FILE.blend`. Use Python only for \
-         what the scene text can't do, such as rigging, sculpting or simulation."
-    )
+    format!("{about}\n\nThe `blendpeek` program is not on the path. Run it from the shell by its full path: {path}\n\n{text}")
 }
 
 /// The short rules on spending fewer tokens: the text of the `lean` skill, so that there is one
@@ -468,8 +473,7 @@ fn rules(helper: bool) -> Option<String> {
     if std::env::var_os("NOREPEAT_RULES").is_some_and(off) {
         return None;
     }
-    let text = include_str!("../skills/lean/SKILL.md").split("\n---").nth(1)?;
-    let text = text.replace('\r', "").trim().to_string();
+    let text = body(include_str!("../skills/lean/SKILL.md"));
     Some(match helper {
         true => format!("{text}\n{HELPER_RULE}"),
         false => text,
@@ -478,10 +482,6 @@ fn rules(helper: bool) -> Option<String> {
 
 /// Handles one event; returns what to print.
 pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
-    let blender_tip = || match host {
-        Host::Claude => BLENDER_TIP.to_string(),
-        Host::Codex => codex_tip(),
-    };
     let path = state_file(dir, event)?;
     let name = event["hook_event_name"].as_str()?.to_string();
     if name == "UserPromptSubmit" {
@@ -505,7 +505,8 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         })?;
         let mut out = json!({});
         if tip {
-            out["hookSpecificOutput"] = json!({ "hookEventName": name, "additionalContext": blender_tip() });
+            out["hookSpecificOutput"] =
+                json!({ "hookEventName": name, "additionalContext": blender_tip(host) });
         }
         if long {
             out["systemMessage"] = format!(
@@ -568,7 +569,7 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         }
         if tip {
             out["hookSpecificOutput"] =
-                json!({ "hookEventName": "PostToolUse", "additionalContext": blender_tip() });
+                json!({ "hookEventName": "PostToolUse", "additionalContext": blender_tip(host) });
         }
         return (out != json!({})).then_some(out);
     }
@@ -584,7 +585,7 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         note_saving(dir, cut.saved());
     }
     if tip {
-        out["additionalContext"] = BLENDER_TIP.into();
+        out["additionalContext"] = blender_tip(host).into();
     }
     (sizes.is_some() || tip).then(|| json!({ "hookSpecificOutput": out }))
 }

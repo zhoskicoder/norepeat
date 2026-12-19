@@ -1,0 +1,102 @@
+material Plaster: plaster #eeebe5 rough .9
+material Skirt: #f0eee9 rough .5
+material Oak1: wood #b98a56 rough .45
+material Oak2: wood #a8773f rough .5
+material Oak3: wood #c79b68 rough .42
+material Oak4: wood 1.3 #9c6b3a rough .5
+material Frame: #151515 metal rough .4
+material Fabric: fabric #b9b7b2 rough .95
+material Wool: fabric 3 #ddd5c6 rough 1
+material Walnut: wood #5a3a22 rough .35
+material Brass: brushed #c9a15a metal rough .3
+material Linen: linen #efe6d6
+material Bulb: glow #ffd9a0 8
+material Clay: #a8603f rough .85
+material Soil: #2e2219 rough 1
+material Leaf: leaf #3a6a32 rough .5
+material Stem: #4f5a2e rough .7
+material Ceramic: #d8d0c2 rough .75
+material Twig: #4a3a2c rough .8
+material PillowA: fabric #b0715a rough .95
+material PillowB: fabric #8a957a rough .95
+material PillowC: fabric #c4a46a rough .95
+material BookA: #2f4a5a rough .6
+material BookB: #b9ad98 rough .6
+material Paper: #f1ece2 rough .9
+material PaintA: #b4785a rough .8
+material PaintB: #4b5a55 rough .8
+material PaintC: #d9b77a rough .8
+material FrameWood: wood #2a1d14 rough .5
+
+Room/
+Floor/
+FloorA_{row}_{col}: cube .178x1.497x.02 at -.09 0 -.01 x14x4 step .36 1.5 centered Oak1/Oak2/Oak3 | bevel .002 seg 1
+FloorB_{row}_{col}: cube .178x1.497x.02 at .09 0 -.01 x14x5 step .36 1.5 centered Oak4/Oak3/Oak1 | bevel .002 seg 1
+Room/
+BackWall: cube 5.3x.15x2.8 at 0 3.075 1.4 Plaster
+FrontWall: cube 5.3x.15x2.8 at 0 -3.075 1.4 Plaster
+RightWall: cube .15x6.3x2.8 at 2.575 0 1.4 Plaster
+LeftWall: cube .15x6.3x2.8 at -2.575 0 1.4 Plaster | cut cube .4x2.4x2.9 at -2.575 1.6 1.4
+Ceiling: cube 5.3x6.3x.1 at 0 0 2.85 Plaster
+SkirtBack: cube 5x.015x.1 at 0 2.9925 .05 Skirt
+SkirtFront: cube 5x.015x.1 at 0 -2.9925 .05 Skirt
+SkirtRight: cube .015x6x.1 at 2.4925 0 .05 Skirt
+SkirtLeftA: cube .015x3.4x.1 at -2.4925 -1.3 .05 Skirt
+SkirtLeftB: cube .015x.2x.1 at -2.4925 2.9 .05 Skirt
+Window/
+WinV_{1}: cube .05x.05x2.8 at -2.53 .425 1.4 x3 step 0 1.175 0 Frame
+WinH_{1}: cube .05x2.4x.05 at -2.53 1.6 .025 x3 step 0 0 1.375 Frame
+Sofa/
+SofaBase: cube 2.2x.9x.25 at 0 2.5 .3 Fabric | bevel .05 seg 4
+SofaArm_{1}: cube .22x.9x.62 at ±.99 2.5 .48 Fabric | bevel .09 seg 6
+SofaBack: cube 1.78x.2x.5 at 0 2.85 .65 Fabric | bevel .07 seg 5
+Seat_{1}: cube .875x.7x.16 at ±.442 2.4 .505 Fabric | bevel .06 seg 4 | puff .03
+BackCush_{1}: cube .875x.2x.45 at ±.442 2.66 .81 rot -12 0 0 Fabric | bevel .07 seg 4 | puff .04
+SofaLeg_{1}: cylinder r.022 .016 h.12 at ±1.0 2.5±.36 .06 Walnut
+PillowL: cube .46x.12x.46 at -.6 2.5 .82 rot -18 0 8 PillowA | bevel .05 seg 4 | puff .07
+PillowM: cube .44x.12x.44 at -.15 2.52 .81 rot -16 0 -4 PillowB | bevel .05 seg 4 | puff .07
+PillowR: cube .46x.12x.46 at .62 2.5 .82 rot -18 0 -9 PillowC | bevel .05 seg 4 | puff .07
+Rug: cube 2.4x1.7x.025 at 0 1.55 .0125 Wool | bevel .008 seg 2
+Table/
+TableTop: cylinder r.45 h.035 at 0 1.4 .4225 Walnut | bevel .008 seg 3
+TableLeg_{1}: cylinder r.02 .014 h.405 at 0 1.4 .2025 x3 ring .3 Walnut
+Book1: cube .26x.19x.03 at -.12 1.3 .455 rot 0 0 14 BookA | bevel .003 seg 1
+Book2: cube .22x.16x.025 at -.11 1.3 .4825 rot 0 0 4 BookB | bevel .003 seg 1
+Vase: lathe .03,0 .07,.02 .085,.1 .07,.19 .035,.25 .03,.29 .038,.3 at .15 1.5 .44 Ceramic
+Branch1: tube .15,1.5,.7 (.16,1.49,.9) .22,1.45,1.12 r.004 Twig
+Branch2: tube .15,1.5,.7 (.12,1.52,.92) .05,1.56,1.08 r.004 Twig
+Branch3: tube .15,1.5,.7 (.16,1.53,.95) .19,1.6,1.2 r.004 Twig
+Branch4: tube .15,1.5,.7 (.2,1.5,.85) .32,1.48,.98 r.0035 Twig
+Branch5: tube .15,1.5,.7 (.13,1.47,.88) .08,1.4,1.02 r.0035 Twig
+Twig1: tube .19,1.47,1.0 .26,1.44,1.06 r.0025 Twig
+Twig2: tube .16,1.55,1.05 .1,1.6,1.12 r.0025 Twig
+Lamp/
+LampBase: cylinder r.14 h.02 at -1.55 2.62 .01 Brass | bevel .005 seg 2
+LampPole: cylinder r.009 h1.45 at -1.55 2.62 .745 Brass
+LampShade: cone r.22 .16 h.3 at -1.55 2.62 1.55 Linen | shell .004 open top bottom
+LampBulb: sphere r.04 at -1.55 2.62 1.48 Bulb
+LampLight: light point 35 #ffc489 at -1.55 2.62 1.48
+Plant/
+Pot: lathe .13,0 .17,.03 .2,.38 .215,.4 .215,.44 0,.44 at 1.95 2.5 0 Clay | bevel .005
+Soil: cylinder r.2 h.01 at 1.95 2.5 .445 Soil
+Stem_{1}: tube 1.95,2.5,.44 (1.97,2.49,1.0) 1.93,2.52,1.7 r.012 Stem
+Leaf1_{1}: leaf .42x.17 at 1.95 2.5 .75 rot 0 -25 0 x8 ring .05 Leaf
+Leaf2_{1}: leaf .45x.18 at 1.95 2.5 .98 rot 0 -35 20 x8 ring .05 Leaf
+Leaf3_{1}: leaf .4x.16 at 1.95 2.5 1.2 rot 0 -40 10 x7 ring .05 Leaf
+Leaf4_{1}: leaf .36x.15 at 1.95 2.5 1.42 rot 0 -50 30 x6 ring .04 Leaf
+Leaf5_{1}: leaf .3x.13 at 1.95 2.5 1.62 rot 0 -60 0 x5 ring .03 Leaf
+Picture/
+PicFrame: cube 1.0x.03x.72 at 0 2.985 1.7 FrameWood | cut cube .94x.1x.66 at 0 2.985 1.7
+PicPaper: cube .94x.01x.66 at 0 2.99 1.7 Paper
+PicA: cube .34x.004x.44 at -.14 2.984 1.72 PaintA
+PicB: cube .2x.004x.2 at .17 2.984 1.62 PaintB
+PicC: cube .12x.004x.3 at .18 2.983 1.82 PaintC
+
+world image sunset 1.0
+Sun: light sun 6 #ffd2a0 rot 0 -56 12
+camera 26 at 0 -2.85 1.3 rot 90 0 0
+scene 960x540 cycles 128 samples exposure .35
+Stem2: tube 1.98,2.48,.44 (2.05,2.45,.8) 2.12,2.4,1.25 r.009 Stem
+Stem3: tube 1.92,2.53,.44 (1.84,2.58,.75) 1.76,2.62,1.1 r.009 Stem
+Leaf6_{1}: leaf .38x.16 at 2.1 2.41 1.15 rot 0 -30 45 x5 ring .04 Leaf
+Leaf7_{1}: leaf .36x.15 at 1.77 2.61 1.02 rot 0 -20 -15 x5 ring .04 Leaf

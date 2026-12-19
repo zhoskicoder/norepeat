@@ -258,6 +258,9 @@ pub enum DataDetail {
         spot_size: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<f64>,
+        /// The other side of an area light that isn't square or round.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size_y: Option<f64>,
     },
     Camera {
         projection: String,
@@ -629,7 +632,7 @@ impl<'a> Builder<'a> {
         let f = self.f;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for e in &self.ids.all {
-            if !is_ui_type(&e.code) {
+            if !is_ui_type(&e.code) && !e.builtin {
                 *counts.entry(type_plural(&e.code)).or_default() += 1;
             }
         }
@@ -1336,6 +1339,11 @@ impl<'a> Builder<'a> {
                         1 => d.float("sun_angle").map(deg),
                         _ => None,
                     },
+                    // 1 is a rectangle, 5 an ellipse.
+                    size_y: d
+                        .float("area_sizey")
+                        .map(round6)
+                        .filter(|_| t == 4 && matches!(d.int("area_shape"), Some(1 | 5))),
                 }
             }
             "camera" => {

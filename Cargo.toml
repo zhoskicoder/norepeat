@@ -1,18 +1,32 @@
-[package]
-name = "norepeat"
-version = "0.5.0"
+[workspace]
+members = ["blendpeek"]
+default-members = [".", "blendpeek"]
+
+[workspace.package]
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Keeps Claude Code and Codex from paying for tool output they do not need: repeats become a one-line pointer and large command output is made smaller"
 license = "MIT"
+repository = "https://github.com/zhoskicoder/norepeat"
+
+[package]
+name = "norepeat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Keeps Claude Code and Codex from paying for tool output they do not need: repeats become a one-line pointer and large command output is made smaller"
 keywords = ["claude", "codex", "tokens", "llm", "hooks"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 serde_json = "1"
 
+# For both programs.
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

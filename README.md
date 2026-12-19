@@ -1,6 +1,13 @@
 # norepeat
 
-A plugin for Claude Code and Codex that saves tokens by itself, and a report that shows where your tokens really go. Written in Rust, with a small JavaScript module for the start of a chat. It runs on your computer and sends nothing anywhere.
+A plugin for Claude Code and Codex that saves tokens. It works by itself in every chat, builds Blender scenes from short text instead of Python scripts, and shows where your tokens really go. Written in Rust, with a small JavaScript module for the start of a chat. It runs on your computer and sends nothing anywhere.
+
+Measured with Claude Opus 5.5 at API prices, against the same Claude without it ([how](#how-much-it-saves)):
+
+| | tokens written | cost |
+|---|---|---|
+| seven small programming jobs | 25% fewer | **55% less** |
+| two realistic Blender scenes | 70% fewer | **65% less** |
 
 In Claude Code it does six things, and you don't have to do anything for the first four:
 
@@ -9,7 +16,7 @@ In Claude Code it does six things, and you don't have to do anything for the fir
 3. **Makes large command output smaller.** Claude gets the start, the end, the lines that look like errors or warnings, and a few examples of lines that look alike. The whole output is kept in a file that Claude can read from.
 4. **Stops repeats.** When a tool returns something Claude already has in the chat, Claude gets one line that points to it. If a file changed, Claude gets only the changed part. After compacting, old skills come back as their beginning and not whole.
 5. **Finds waste.** `/norepeat:waste` reads your past chats and shows what they cost in dollars at API prices, what took the most, how often a whole chat was sent again because its cache was gone, and the size at which compacting would cost you least.
-6. **Makes Blender work shorter.** When you mention Blender, Claude is told to use [blendpeek](blendpeek/README.md), which is included: it builds scenes from short text instead of Python, and prints summaries of `.blend` files.
+6. **Builds Blender scenes from short text.** When you mention Blender, Claude gets one page on [blendpeek](blendpeek/README.md), the second program in this plugin. It then writes one line per part instead of a Python script, changes scenes the same way, and reads `.blend` files as short text. See [Blender](#blender).
 
 In Codex it does 3 to 6. See [Codex](#codex).
 
@@ -46,6 +53,21 @@ whole output is in <the plugin's data folder>/full/3f9a....txt. To see more, use
 limit, or Grep, on that file.]
 ```
 
+## Blender
+
+Ask for what you want, for example "make a glass of whisky in Blender". Claude writes the scene as text, and blendpeek has Blender build it in the background. These two lines are the ice cube in the picture below, with its soft edges and uneven surface:
+
+```text
+material Ice: #f2f7ff glass 1.31 rough .04
+Ice: cube .045 at .002 -.003 .058 rot 14 -19 23 Ice | bevel .007 seg 4 | noise .0007 size .012
+```
+
+![Four renders: a glass of whisky and a living room, each built by Claude with Python scripts and with blendpeek. Python took 34,807 and 41,406 tokens, $1.28 and $1.43. blendpeek took 8,451 and 14,743 tokens, $0.39 and $0.56.](blendpeek/docs/comparison.jpg)
+
+The whole whisky scene is [44 lines](blendpeek/examples/whisky.txt), and the living room is [100](blendpeek/examples/living-room.txt). Claude changes a scene with a few more lines. Mistakes come back with their line numbers before anything is written, and the answer to a small build lists the finished sizes, so a part can be checked without a picture. In the test below Claude looked at 30 pictures with blendpeek and at 60 with Python, in six runs each.
+
+blendpeek also works without the plugin and without Claude. [Its own page](blendpeek/README.md) has all commands, the text format, and how to see `.blend` files in `git diff`.
+
 ## How much it saves
 
 It depends on what you have installed and what you do, so run the report on your own chats. Measured here:
@@ -74,7 +96,14 @@ What else that report showed, which only you can change:
 - **Lost caches.** 8.5% of the cost was sending a whole chat again because its cache was gone, most of it after a break of more than an hour or a change of model in a running chat.
 - **Codex.** In chats from the Codex desktop app (about 2,100 turns), 1.6% of all input was repeated output, and there the plugin can't remove it.
 
-**Blender.** Six scenes built by fresh agents took 24% fewer generated tokens than with Python. A seventh, a campsite built 8 times each way, took 37% fewer and cost 18% less; that one was also used to improve the format. The scenes were similar, with a little more detail in the Python ones.
+**Blender.** A glass of whisky and a living room, as photo-realistic as possible. Claude Opus 5.5 built each of them three times with Python scripts and three times with blendpeek, from the same description, in fresh chats with no other plugins, skills or connectors. The middle runs of both scenes together:
+
+| | tokens written | tokens read | cost |
+|---|---|---|---|
+| Python scripts | 76,213 | 1,720,760 | $2.71 |
+| blendpeek | 23,194 (**70% fewer**) | 472,092 (73% fewer) | $0.95 (**65% less**) |
+
+In both scenes the dearest run with blendpeek cost less than the cheapest one with Python. blendpeek was improved on these two scenes first, so expect less on yours. Six simpler scenes, built once each with an earlier build of this version, took 62% fewer tokens and cost 47% less. [All runs and what to know about them](blendpeek/README.md#how-much-it-saves)
 
 ## Compared with token-optimizer-mcp
 
@@ -114,8 +143,7 @@ Start a new chat afterwards. To try it without installing: `claude --plugin-dir 
 
 ```sh
 cargo build --release
-cargo build --release --manifest-path blendpeek/Cargo.toml
-cp target/release/norepeat blendpeek/target/release/blendpeek bin/
+cp target/release/norepeat target/release/blendpeek bin/
 ```
 
 Building scenes also needs [Blender](https://www.blender.org) itself. Reading `.blend` files doesn't.
@@ -132,6 +160,7 @@ Everything that saves by itself needs nothing from you. For the rest:
 | `norepeat scan --codex` | the same report for Codex chats |
 | `norepeat start --show` | what your chats no longer start with, and why |
 | `norepeat saved` | what was left out of tool results since you installed the plugin |
+| `blendpeek FILE.blend` | what is in a Blender file. [All commands](blendpeek/README.md#commands) |
 | `NOREPEAT_OFF=1` | environment variable that switches everything off |
 | `NOREPEAT_START=off` | leaves the start of a chat as it is |
 | `NOREPEAT_KEEP=name,name` | tools, connectors (with all their tools) or skills that always stay in front, for example `NOREPEAT_KEEP=WebSearch,pdf,Blender` |
@@ -200,9 +229,9 @@ Codex runs `norepeat hook --codex` the same way. It has no field for a changed r
 - A tool that was put away costs one extra step, a tool search, when it is needed after all.
 - For a skill listed by name only, Claude has to judge by the name whether it fits. Name it, start it with `/`, or use `NOREPEAT_KEEP`.
 - A line of large output that matters but has none of the trouble words can be left out, and Claude has to read it from the file. How often that happens has not been measured.
-- The jobs above are small programming jobs in one setup and few runs. They show a direction, not what you will save.
+- The jobs and scenes above are few, and were run in one setup. They show a direction, not what you will save.
 - It was tested in live chats run from the terminal, with the version of Claude Code that the desktop app uses too, but not inside the app itself. The report counts chats of both.
-- The plugin's own cost is the rules, about 170 tokens in each chat, and about 10 milliseconds per tool call.
+- The plugin's own cost is the rules, about 170 tokens in each chat, the page on blendpeek, about 2,000 tokens in a chat where Blender comes up, and about 10 milliseconds per tool call.
 - The report reads Claude Code's and Codex's log files, whose formats aren't documented and may change. Its prices are those of December 2026.
 
 ## Similar tools
@@ -214,6 +243,17 @@ Codex runs `norepeat hook --codex` the same way. It has no field for a changed r
 - [claude-usage-analyzer](https://github.com/SingggggYee/claude-usage-analyzer) reports on usage.
 
 Only token-optimizer-mcp was run side by side with norepeat. The others were only read.
+
+## Development
+
+Both programs are in one workspace: norepeat in `src` and blendpeek in `blendpeek`. The plugin's files for Claude Code are in `hooks`, `skills` and `types`, and those for Codex in `codex`.
+
+```sh
+cargo test                        # both programs; tests that build scenes are skipped without Blender
+node --test tests/start.test.mjs  # the module for the start of a chat
+```
+
+What changed in each version is in the [changelog](CHANGELOG.md).
 
 ## License
 

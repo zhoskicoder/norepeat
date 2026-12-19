@@ -33,6 +33,9 @@ fn qlist(v: &[String], sep: &str) -> String {
 
 /// Like `qlist` with `, `, but at most `max` items and a `+N more` tail.
 fn qlist_cap(v: &[String], max: usize) -> String {
+    if max < usize::MAX && crate::fmt::numbered(v) {
+        return format!("{} ({})", crate::fmt::first_to_last(&v.iter().collect::<Vec<_>>()), v.len());
+    }
     let mut s = v.iter().take(max).map(|s| q(s)).collect::<Vec<_>>().join(", ");
     if v.len() > max {
         let _ = write!(s, ", +{} more", v.len() - max);
@@ -175,9 +178,11 @@ pub fn render(s: &Summary, opts: &TextOpts) -> String {
             o.push('\n');
         }
     }
-    if !s.images.is_empty() {
-        let _ = writeln!(o, "\nimages ({}):", s.images.len());
-        for im in &s.images {
+    // Blender itself keeps two images for its windows.
+    let images: Vec<_> = s.images.iter().filter(|im| im.status != "viewer").collect();
+    if !images.is_empty() {
+        let _ = writeln!(o, "\nimages ({}):", images.len());
+        for im in images {
             let mut l = format!("  {}: {}", q(&im.name), im.source);
             if let Some([w, h]) = im.size {
                 let _ = write!(l, " {w}x{h}");
@@ -193,7 +198,7 @@ pub fn render(s: &Summary, opts: &TextOpts) -> String {
             if !im.used_by.is_empty() {
                 let cap = if opts.full { usize::MAX } else { USERS_MAX };
                 let _ = write!(l, " <- {}", qlist_cap(&im.used_by, cap));
-            } else if im.users == 0 && im.status != "viewer" {
+            } else if im.users == 0 {
                 l.push_str(" (unused)");
             }
             o.push_str(&l);
@@ -327,13 +332,19 @@ fn props_line(m: &serde_json::Map<String, serde_json::Value>) -> String {
     parts.join(", ")
 }
 
-struct Line {
-    name: String,
-    base: String,
-    /// Everything but name, parent and transform; empty means "never collapse".
-    sig: String,
-    parent: Option<String>,
+/// Objects that differ only in their materials share a line from this many on.
+const MIXED_MIN: usize = 6;
+
+struct Line<'a> {
     text: String,
+    /// None if it can't share a line.
+    ob: Option<&'a ObjectInfo>,
+}
+
+impl<'a> Line<'a> {
+    fn of(ob: &'a ObjectInfo) -> Line<'a> {
+        Line { text: object_line(ob), ob: Some(ob) }
+    }
 }
 
 fn collection(
@@ -359,68 +370,126 @@ fn collection(
     o.push('\n');
 
     let inner = "  ".repeat(depth + 1);
-    let plain = |name: &str, text: String| Line {
-        name: name.into(),
-        base: String::new(),
-        sig: String::new(),
-        parent: None,
-        text,
-    };
     let mut lines: Vec<Line> = Vec::new();
     for name in &c.objects {
-        if !printed.insert(name.clone()) {
-            lines.push(plain(name, format!("{} (also above)", q(name))));
+        let again = !printed.insert(name.clone());
+        lines.push(match objects.get(name) {
+            Some(ob) if !again => Line::of(ob),
+            _ => Line { text: if again { format!("{} (also above)", q(name)) } else { q(name) }, ob: None },
+        });
+    }
+    let mut groups = if opts.full { HashMap::new() } else { alike(&lines) };
+    let hidden: HashSet<usize> = groups.values().flat_map(|g| g[1..].iter().copied()).collect();
+    let limit = if opts.full { usize::MAX } else { opts.max_objects };
+    let (mut shown, mut left) = (0, 0);
+    for i in (0..lines.len()).filter(|i| !hidden.contains(i)) {
+        let group = groups.remove(&i);
+        if shown >= limit {
+            left += group.map_or(1, |g| g.len());
             continue;
         }
-        match objects.get(name) {
-            Some(ob) => lines.push(Line {
-                name: ob.name.clone(),
-                base: base_name(&ob.name).to_string(),
-                sig: signature(ob),
-                parent: parent_text(ob),
-                text: object_line(ob),
-            }),
-            None => lines.push(plain(name, q(name))),
-        }
-    }
-    // Collapse runs of 3+ objects that differ only in their number suffix and transform.
-    // The children of copies have copies as parents: `Foot.005` under `Stool.001`.
-    let same = |a: &Line, b: &Line| {
-        let family = |l: &Line| l.parent.as_deref().map(|p| base_name(p).to_string());
-        a.base == b.base && a.sig == b.sig && family(a) == family(b)
-    };
-    let limit = if opts.full { usize::MAX } else { opts.max_objects };
-    let (mut i, mut shown) = (0, 0);
-    while i < lines.len() && shown < limit {
-        let mut j = i + 1;
-        if !opts.full && !lines[i].sig.is_empty() {
-            while j < lines.len() && same(&lines[i], &lines[j]) {
-                j += 1;
-            }
-        }
-        if j - i < 3 {
-            j = i + 1;
-            let _ = writeln!(o, "{inner}{}", lines[i].text);
-        } else {
-            let (a, b) = (&lines[i], &lines[j - 1]);
-            let parent = match (&a.parent, &b.parent) {
-                (Some(x), Some(y)) if x != y => format!(" | parent {x} .. {y}"),
-                (Some(x), _) => format!(" | parent {x}"),
-                _ => String::new(),
-            };
-            let (what, rest) =
-                a.sig.split_once(" | ").map_or((a.sig.as_str(), String::new()), |(w, r)| (w, format!(" | {r}")));
-            let (a, b) = (q(&a.name), q(&b.name));
-            let _ = writeln!(o, "{inner}{a} .. {b} ({} objects, transforms differ): {what}{parent}{rest}", j - i);
-        }
         shown += 1;
-        i = j;
+        let text = match group {
+            Some(g) => group_text(&g.iter().filter_map(|i| lines[*i].ob).collect::<Vec<_>>()),
+            None => std::mem::take(&mut lines[i].text),
+        };
+        let _ = writeln!(o, "{inner}{text}");
     }
-    if i < lines.len() {
-        let _ = writeln!(o, "{inner}... {} more objects (use --full)", lines.len() - i);
+    if left > 0 {
+        let _ = writeln!(o, "{inner}... {left} more objects (use --full)");
     }
     for child in &c.children {
         collection(o, child, depth + 1, objects, printed, opts);
+    }
+}
+
+/// The objects that are worth one line together, by the first of them: three or more that differ only in the number
+/// at the end of their name and in where they are.
+fn alike(lines: &[Line]) -> HashMap<usize, Vec<usize>> {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, ob) in lines.iter().enumerate().filter_map(|(i, l)| Some((i, l.ob?))) {
+        // The children of copies have copies as parents: `Foot.005` under `Stool.001`.
+        let family = parent_text(ob).map(|p| without_number(&p).to_string()).unwrap_or_default();
+        groups.entry([without_number(&ob.name), &family, &signature(ob, false)].join("\n")).or_default().push(i);
+    }
+    let mut out = HashMap::new();
+    for g in groups.into_values().filter(|g| g.len() > 2) {
+        // With different materials, only many are worth one line.
+        let mut kinds: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in &g {
+            kinds.entry(lines[*i].ob.map(|ob| signature(ob, true)).unwrap_or_default()).or_default().push(*i);
+        }
+        if g.len() >= MIXED_MIN || kinds.len() == 1 {
+            out.insert(g[0], g);
+        } else {
+            out.extend(kinds.into_values().filter(|k| k.len() > 2).map(|k| (k[0], k)));
+        }
+    }
+    out
+}
+
+/// `Leg_1 .. Leg_4 (4 objects): mesh 8v 6f 12tris, size 0.1x0.1x0.7, at x -0.9..0.9, y -0.4..0.4, z -0.4 | parent Table`.
+fn group_text(obs: &[&ObjectInfo]) -> String {
+    let (a, b) = (obs[0], obs[obs.len() - 1]);
+    let parent = match (parent_text(a), parent_text(b)) {
+        (Some(x), Some(y)) if x != y => format!(" | parent {x} .. {y}"),
+        (Some(x), _) => format!(" | parent {x}"),
+        _ => String::new(),
+    };
+    let mut mats: Vec<String> = Vec::new();
+    for m in obs.iter().flat_map(|ob| tail_parts(ob)).filter(|p| p.starts_with("mats ")) {
+        if !mats.contains(&m) {
+            mats.push(m);
+        }
+    }
+    let sig = signature(a, true);
+    let (mut what, mut rest) =
+        sig.split_once(" | ").map_or((sig.clone(), String::new()), |(w, r)| (w.to_string(), format!(" | {r}")));
+    if let [one, others @ ..] = mats.as_slice() {
+        // `mats Red / Blue / Green`
+        let mut all = one.clone();
+        for m in others.iter().take(7) {
+            let _ = write!(all, " / {}", m.trim_start_matches("mats "));
+        }
+        if others.len() > 7 {
+            let _ = write!(all, " / +{} more", others.len() - 7);
+        }
+        rest = rest.replace(one.as_str(), &all);
+    }
+    // What all have in common, and how far they reach.
+    let same = |part: &str| {
+        let of = |ob: &ObjectInfo| transform_parts(ob).into_iter().find(|p| p.starts_with(part));
+        let first = of(a);
+        obs.iter().all(|ob| of(ob) == first).then_some(first)
+    };
+    for part in ["size ", "scale "].map(same).into_iter().flatten().flatten() {
+        let _ = write!(what, ", {part}");
+    }
+    let reach = [0, 1, 2].map(|i| {
+        let all = || obs.iter().map(|ob| ob.location[i]);
+        let (lo, hi) = (num(all().fold(f64::INFINITY, f64::min)), num(all().fold(f64::NEG_INFINITY, f64::max)));
+        let axis = ["x", "y", "z"][i];
+        if lo == hi {
+            format!("{axis} {lo}")
+        } else {
+            format!("{axis} {lo}..{hi}")
+        }
+    });
+    let _ = write!(what, ", at {}", reach.join(", "));
+    match ["rot", "quat"].map(same) {
+        [Some(r), Some(q)] => r.or(q).iter().for_each(|p| _ = write!(what, ", {p}")),
+        _ => what.push_str(", turned differently"),
+    }
+    format!("{} .. {} ({} objects): {what}{parent}{rest}", q(&a.name), q(&b.name), obs.len())
+}
+
+/// `Rock.017`, `Rock_17`, `Tile_2_3` -> `Rock`, `Rock`, `Tile`.
+fn without_number(n: &str) -> &str {
+    let s = n.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | ' '));
+    if s.is_empty() {
+        n
+    } else {
+        s
     }
 }
 
@@ -442,10 +511,10 @@ fn parent_text(ob: &ObjectInfo) -> Option<String> {
 }
 
 /// Everything about an object except its name, data name, parent and transform.
-fn signature(ob: &ObjectInfo) -> String {
+fn signature(ob: &ObjectInfo, materials: bool) -> String {
     let mut parts = vec![kind_and_data(ob, false)];
     parts.extend(tail_parts(ob));
-    parts.retain(|p| !p.is_empty());
+    parts.retain(|p| !p.is_empty() && (materials || !p.starts_with("mats ")));
     parts.join(" | ")
 }
 
@@ -517,7 +586,7 @@ fn detail_text(d: &DataDetail) -> String {
             }
             s
         }
-        DataDetail::Light { light, power, color, spot_size, size } => {
+        DataDetail::Light { light, power, color, spot_size, size, size_y } => {
             let mut s = light.clone();
             if light == "sun" {
                 let _ = write!(s, " strength {}", num(*power));
@@ -533,6 +602,9 @@ fn detail_text(d: &DataDetail) -> String {
             if light == "area" {
                 if let Some(sz) = size {
                     let _ = write!(s, " size {}", num(*sz));
+                }
+                if let Some(sz) = size_y {
+                    let _ = write!(s, "x{}", num(*sz));
                 }
             }
             s
@@ -738,6 +810,17 @@ pub fn object_line(ob: &ObjectInfo) -> String {
     parts.extend(parent_text(ob).map(|p| format!("parent {p}")));
     parts.extend(tail_parts(ob));
     format!("{}: {}", q(&ob.name), parts.join(" | "))
+}
+
+/// The lines of some objects and materials, each in full.
+pub fn lines(objects: &[&ObjectInfo], materials: &[&MaterialInfo], opts: &TextOpts) -> String {
+    let limit = if opts.full { usize::MAX } else { opts.max_objects };
+    let mut o: Vec<String> = objects.iter().take(limit).map(|ob| object_line(ob)).collect();
+    if objects.len() > limit {
+        o.push(format!("... {} more objects (use --full)", objects.len() - limit));
+    }
+    o.extend(materials.iter().map(|m| format!("material {}", material_line(m, opts))));
+    o.join("\n")
 }
 
 fn material_line(m: &MaterialInfo, opts: &TextOpts) -> String {

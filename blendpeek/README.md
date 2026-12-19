@@ -1,10 +1,12 @@
 # blendpeek
 
-Read Blender `.blend` files as short text, and build them from short text.
+Read Blender `.blend` files as short text, and build and change them with short text.
+
+This is the Blender part of [norepeat](../README.md), a plugin that saves tokens in Claude Code and Codex. With the plugin, Claude uses it by itself. It also works alone, with any agent or by hand.
 
 `blendpeek` is a small command-line tool that prints a compact, plain-text summary of a `.blend` file: scenes, the collection tree, objects with their modifiers and materials, node graphs, images, linked libraries, animation and missing files. The output is sized for an AI coding agent's context window. People can use it too, in code review or in `git diff`. Reading needs no Blender.
 
-It also works the other way: [`blendpeek build`](#build) turns a scene written in the same style into a `.blend` or `.glb`, using an installed Blender.
+It also works the other way: [`blendpeek build`](#build) turns a few lines of text into a `.blend` or `.glb`, and [`blendpeek edit`](#edit) changes a file that is there. Both use an installed Blender. Claude built two realistic scenes this way with [70% fewer tokens and for 65% less](#how-much-it-saves) than with Python scripts.
 
 ```text
 $ blendpeek scene.blend
@@ -50,7 +52,7 @@ MISSING FILES (1):
 
 That is 1.7 KB, about 400 tokens, for a 621 KB file. It takes about 50 ms and needs no Blender.
 
-- **Reading needs no Blender, Python, add-on or server.** A single binary of about 2 MB. It reads the struct catalog (SDNA) that every `.blend` file carries, which is how Blender itself reads files from other versions.
+- **Reading needs no Blender, Python, add-on or server.** A single binary of less than 3 MB. It reads the struct catalog (SDNA) that every `.blend` file carries, which is how Blender itself reads files from other versions.
 - **Current.** Reads Blender 5.x files, including the new 64-bit block headers, as well as older ones, and compressed files (zstd, and gzip from before Blender 3.0).
 - **Built for agents.** Start with the short overview, then go deeper only where needed: one node graph in full, the raw stored fields of one datablock, a semantic diff of two versions, or a list of problems.
 
@@ -66,34 +68,37 @@ blendpeek answers the common questions (what's in this file, what changed, what'
 
 ## Install
 
-With Rust 1.87 or newer, in a clone of this repository:
+With Claude Code or Codex, [install norepeat](../README.md#install) and it is there.
+
+Alone, on 64-bit Windows: download [`bin/blendpeek.exe`](../bin/blendpeek.exe), one file that needs nothing else. On macOS and Linux, or to build it yourself, with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
-cargo install --path .
+cargo install --locked --git https://github.com/zhoskicoder/norepeat blendpeek
 ```
 
-Prebuilt binaries for Windows, macOS and Linux are attached to each GitHub release. The release workflow builds them when a version tag such as `v0.1.0` is pushed.
+`build` and `edit` also need [Blender](https://www.blender.org).
 
 ## Commands
 
 | Command | Prints |
 |---|---|
-| `blendpeek FILE...` (or `summary`) | The overview shown above |
+| `blendpeek FILE...` (or `summary`) | The overview shown above. With names after the file, only those: `blendpeek room.blend 'Chair_*' Lamp` |
 | `nodes FILE TREE` | One node tree in full: every node, every changed value, every link |
 | `show FILE ID [FIELDS...]` | The raw stored fields of one datablock: the escape hatch for anything else |
 | `diff OLD NEW` | What changed between two files, by name |
 | `check FILE...` | Missing files, broken references and common mistakes. Exits 1 on errors |
 | `deps FILE...` | External files (images, libraries, caches, sounds, fonts, ...) and whether they exist |
 | `ids FILE` | Datablocks by type, with libraries and fake users |
-| `build TEXT -o FILE` | Makes a `.blend`, `.glb` or `.gltf` from a scene written as text. Needs Blender |
-| `syntax` | How to write that text, on one page |
+| `build TEXT -o FILE` | Makes a `.blend`, `.glb` or `.gltf` from a few lines of text. Needs Blender |
+| `edit FILE TEXT` | Changes a `.blend` in place, or into another file with `-o`. Needs Blender |
+| `syntax` | How to write that text, on one page; `syntax more` has the rest |
 | `dna FILE [STRUCT]` | The struct catalog stored in the file, for use with `show` |
 
 Every command that reads files except `dna` takes `--json`, or `--pretty` for indented JSON. Run `blendpeek help <command>` for all options.
 
 Datablocks are named `type:name`, for example `object:Hero`, `material:RedPaint`, `nodegroup:Scatter`, `world:Studio` or `scene:Main`. Blender's prefixed names (`OBHero`) work too, and so does a bare name if it is unique.
 
-Exit codes: 0 means OK; 1 means problems were found (`check`, `deps --missing`, `diff --exit-code`); 2 means an error.
+Exit codes: 0 means OK; 1 means problems were found (`check`, `deps --missing`, `diff --exit-code`) or that the file has nothing with the names asked for; 2 means an error.
 
 ### summary
 
@@ -106,7 +111,9 @@ Hero: mesh Cube 8v 6f 12tris, size 2x2x2, at (0, 0, 3) | mods Subdivision(levels
 - `8v 6f 12tris` counts vertices, faces and triangles. `size` is the base mesh's size times the object's scale, before modifiers. `at` is the location; it is left out at the origin, and so are rotation and scale when unchanged.
 - The parts are modifiers with their key settings (including Geometry Nodes inputs that differ from the group's defaults), materials, parent, constraints, animation, drivers, particle systems, custom properties and visibility flags.
 - Each material gets one line showing the inputs of its main shader node (`<-` for a link, `=` for a changed value). Each node group gets its interface and the node types it uses. `<-` at the end of a line lists the users.
+- Objects that differ only in the number in their name and in where they are share one line: `Leg_1 .. Leg_4 (4 objects): mesh 8v 6f 12tris, size 0.1x0.1x0.7, at x -0.9..0.9, y -0.4..0.4, z -0.4`.
 - Collections longer than `--max-objects` (default 100) are cut short with a count of the rest. `--full` removes all limits and adds full node graphs.
+- Names after the file print only those objects, each on its own line: `Table`, `'Chair_*'`, `'Kitchen/*'` for a whole collection. The name of a material works too, and `lights` or `cameras`. If nothing fits, the whole file is printed.
 - `--no-file-check` skips checking whether referenced files exist.
 
 ### nodes
@@ -186,30 +193,29 @@ It exits 1 on errors, or on warnings as well with `--strict`, so it can run in C
 
 ### build
 
-Blender scripts are long, and an agent pays for every line it writes. `build` takes the scene in the style the summary prints: one line per thing, with short forms for what scripts need loops and math for.
+Blender scripts are long, and an agent pays for every token it writes. `build` takes one line per part instead, with short forms for what scripts need loops and math for:
 
 ```text
-scene Breakfast: 960x540, EEVEE 64 samples
-world: color #8899aa, strength 0.6
-materials:
-  Wood: color #8a5a2b, roughness 0.5
-  Glow: emission #ffcc88 8
-  Moss:
-    Noise: TexNoise | Scale=6
-    Ramp: Mix(RGBA) | Factor<-Noise.Factor, A=#2f3d1e, B=#7a8a45
-    Skin: BsdfPrincipled | Base Color<-Ramp.Result, Roughness=0.9
+scene Breakfast: 960x540
+world #8899aa .6
+material Wood: #8a5a2b rough .5
+material Glow: glow #ffcc88 8
+material Moss:
+  Noise: TexNoise | Scale=6
+  Ramp: Mix(RGBA) | Factor<-Noise.Factor, A=#2f3d1e, B=#7a8a45
+  Skin: BsdfPrincipled | Base Color<-Ramp.Result, Roughness=.9
 
 Furniture/
-  Table: cube size 2x1x0.08, at (0, 0, 0.72) | mats Wood | mods Bevel(width 0.02, segments 3)
-    Leg: cylinder size 0.08x0.68, at (±0.9, ±0.4, -0.38) | mats Wood
-  Stool x6: cylinder size 0.4x0.06, at (0, 0, 0.45), ring 1.5 | mats Wood
-    Foot: cylinder size 0.04x0.46, at (±0.12, ±0.12, -0.22), rot (±8, ∓8, 0) | mats Wood
-  Vase: lathe [(0,0), (0.08,0), (0.13,0.14), (0.04,0.26), (0.06,0.3)], at (0.5, 0.1), on Table, smooth | mats #3366aa
-  Candle x3: cylinder size 0.05x0.15, at (-0.6, 0, 0), step (0.15, 0, 0), on Table | mats Glow
-Floor: plane size 14
-Pebble x60: icosphere, scale 0.04..0.12, scatter 8x8 gap 0.4, rot (0..360, 0..360, 0), on Floor | mats Moss
-Cam: camera 40mm, at (3.5, -4.5, 3), aim (0, 0, 0.5)
-Sun: light sun strength 3 color #ffe8cc, rot (35, 25, 0)
+  Table: cube 2x1x.08 at 0 0 .72 Wood | bevel .02 seg 3
+    Leg: cylinder r.04 h.68 at ±.9 ±.4 -.38 Wood
+  Stool x6: cylinder r.2 h.06 at 0 0 .45 ring 1.5 Wood
+    Foot: cylinder r.02 h.46 at ±.12 ±.12 -.22 rot ±8 ∓8 0 Wood
+  Vase: lathe 0,0 .08,0 (.12,.14) .04,.26 .06,.3 at .5 .1 on Table #3366aa | shell .01 open top
+  Candle x3: cylinder r.025 h.15 at -.6 0 step .15 0 0 on Table Glow
+Floor: plane 14x14
+Pebble x60: icosphere scale .04..0.12 scatter 8x8 gap .4 rot 0..360 0..360 0 on Floor Moss
+camera 40 at 3.5 -4.5 3 aim 0 0 .5
+light sun 3 #ffe8cc rot 35 25 0
 ```
 
 ```sh
@@ -218,43 +224,102 @@ blendpeek build examples/table.txt -o table.blend --render table.png
 
 ![The rendered scene: a wooden table with a blue vase and three candles, six stools around it, and moss-covered pebbles](docs/table.png)
 
-That is 102 objects in 24 lines:
+That is 102 objects in 19 lines:
 
 - `±` makes one copy per side, so one `Leg` line gives four legs.
-- `x6` with `ring`, `step` or `scatter` makes six copies in a circle, a row or at random without overlaps. `0.04..0.12` is a random value per copy. The same text always gives the same scene.
+- `x6` with `ring`, `step` or `scatter` makes six copies in a circle, a row or at random without overlaps. `.04..0.12` is a random value per copy. The same text always gives the same scene. `#c33/#3a6/Oak` gives copies these colors in turn, in a grid like a chessboard.
 - Indented objects are children, and every copy of the parent gets its own.
-- `on Table` rests an object on what is below it, terrain included, and `aim` points a camera or light.
-- Materials are one line, or a node tree in exactly the text that `blendpeek nodes` prints. Node groups for Geometry Nodes work the same way, so an agent can print one, change it and build it again.
+- `on Table` rests an object on what is below it, terrain included. `aim` points a camera or light, and a camera without a place is put where it sees what it aims at.
+- A color after a shape is its material. One word gives it a real texture, in any color: `wood #b98a56`, `fabric`, `leather`, `stone`. Materials with more to them have one line, or a node tree in exactly the text that `blendpeek nodes` prints.
+- `world image sunset .6` lights the scene with one of the light images that come with Blender. The image is kept in the file.
 - Any modifier, constraint or node can be used by its Blender name, with its Python setting names.
 
-`blendpeek syntax` prints the whole format on one page (under 6 KB), which is all an agent has to read.
+The text can be an argument, a file or standard input, so a single part is one command. Steps after `|` cut, join, drill, bevel and hollow shapes, and the result is always one closed solid:
 
-Mistakes are reported together, with line numbers and suggestions, and then nothing is written:
+```sh
+blendpeek build 'Bracket: cube 4x2x.4 | bevel z .3 seg 8 | hole z r.15 at ±1.6 ±.6 | hole z r.5' -o bracket.glb
+```
 
 ```text
-line 3: unknown modifier 'Bevl'; did you mean Bevel or Weld?
-line 7: material 'Wod': no such material; did you mean 'Wood'?
-blendpeek: 2 problems in room.txt; nothing was written
+built bracket.glb
+Bracket: x -2..2, y -1..1, z -0.2..0.2; closed, 1 piece, 5 holes through
+```
+
+The report lists up to 20 finished shapes with their measured sizes (8 when a picture is rendered too), so an agent can check a part without looking at it. `noise 3 size 12` is a step too: it makes hills from a plane and rocks from a ball. `puff .07` makes a cushion.
+
+`blendpeek syntax` prints what an agent has to know on one page of 3.5 KB. `blendpeek syntax more` has the rest, such as node trees.
+
+Mistakes are reported together, with line numbers and suggestions, and then nothing is written. A text that was part of the command is kept, so only its wrong lines have to be sent again:
+
+```text
+line 2: unknown kind 'cylindr'; did you mean 'cylinder'?
+line 4: unknown section 'shel'; did you mean 'shell'?
+blendpeek: 2 problems in the text; nothing was written
+The text is kept; to send only the corrected lines: blendpeek build --fix '2: Lamp: ...
+4: Cup: ...' -o room.blend (and the other options as before)
 ```
 
 The text is data, never code, so building a file can't run anything from it. Existing files are only replaced with `--force`, and Blender then keeps the old `.blend` as `.blend1`. `--script out.py` writes a Python script instead, which adds the scene to an open Blender, for example through an MCP server: `exec(open("out.py").read())`.
 
-Blender is looked for in `--blender PATH`, the `BLENDER` environment variable, `PATH` and the usual install folders.
+Blender is looked for in `--blender PATH`, the `BLENDER` environment variable, `PATH` and the usual install folders. A build takes about 2 seconds, most of which is Blender starting.
 
-Does it save tokens? Two measurements, both with fresh Claude agents given the same request and told only which way to build:
+### edit
 
-| | Python script | scene text |
-|---|---|---|
-| six scenes: size of what was written | 56,435 characters | 18,394 (3× shorter) |
-| six scenes: tokens generated | 77,958 | 59,611 (24% fewer) |
-| one campsite, 8 runs each: tokens generated, average | 7,785 | 4,943 (37% fewer) |
-| one campsite, 8 runs each: cost of the whole run, average | $0.237 | $0.193 (18% less) |
+To change a file, write lines about what is in it, with only what gets different:
 
-The gain in cost is smaller than the gain in text, because an agent also reads its own chat again at every step. Runs differ a lot: the campsite took 5,174 to 9,639 tokens with Python and 3,412 to 6,074 with scene text. That scene was also used to find and fix problems in the format, so expect the result for others to be closer to the first one. The Python scenes tended to have a little more detail.
+```sh
+blendpeek edit table.blend 'Candle*: #c44
+Vase: move .3 0 0
+Cup: cylinder r.04 h.1 at .2 -.2 on Table Glow | shell .005 open top
+- Pebble*'
+```
+
+```text
+saved table.blend
++ Cup: x 0.16..0.24, y -0.24..-0.16, z 0.76..0.86; closed, 1 piece | Glow
++ material c44
+Candle, Candle.001, Candle.002: materials Glow -> c44
+- Pebble .. Pebble.059
+Vase: location (0.5, 0.1, 0.76) -> (0.8, 0.1, 0.76)
+```
+
+- A name that is in the file is changed, a new one is added, and `- Name` deletes. `Chair_*`, `Lamp, Vase` and `Kitchen/*` mean several at once.
+- What can be changed: place, rotation, scale and size, colors and materials, modifiers and constraints (`mods Bevel(width .05), -Array`), keys, parent, visibility, name, and the settings of lights, cameras and text. Steps such as `hole` and `bevel` work on closed meshes that are in the file.
+- The answer lists what is different, read back from the saved file, and warnings that weren't there before. If something is wrong, such as a name, the file stays as it was and the message says what there is.
+- The file is changed in place, and Blender keeps the old one as `.blend1`. With `-o other.blend` it stays as it is. `--render view.png` adds a picture.
+- A file from a newer Blender than the installed one is refused, because saving it would lose data.
+
+## How much it saves
+
+![Four renders: a glass of whisky and a living room, each built by Claude with Python scripts and with blendpeek](docs/comparison.jpg)
+
+Two scenes, each as photo-realistic as possible. Claude Opus 5.5 built both in Claude Code, three times with Python scripts that run in background Blender and three times with blendpeek. Both sides got the same description in a fresh chat, without plugins, skills or connectors. The Python side was also told where Blender is and to run a script in the background, and the blendpeek side got the page that the plugin gives Claude. The table shows each side's middle run by tokens written, and the other runs in brackets:
+
+| | | tokens written | tokens read | cost |
+|---|---|---|---|---|
+| Whisky | Python | 34,807 (21,748 and 35,257) | 916,720 | $1.28 ($0.71 and $1.29) |
+| | blendpeek | 8,451 (8,204 and 9,125) | 231,095 | $0.39 ($0.38 and $0.37) |
+| Living room | Python | 41,406 (36,326 and 74,387) | 804,040 | $1.43 ($1.18 and $2.72) |
+| | blendpeek | 14,743 (11,969 and 26,536) | 240,997 | $0.56 ($0.43 and $1.10) |
+| Both, middle runs | | **70% fewer** | 73% fewer | **65% less** |
+
+Tokens and costs are those that Claude Code reports, at API prices. The pictures were rendered again from the saved files, all with the same settings.
+
+What to know about these numbers:
+
+- blendpeek was improved on these two scenes first, so expect less on yours. Before that, one run per scene took 28% fewer tokens and cost 19% less.
+- Six simpler scenes (a dining table, a campsite, a robot, a desk, a village and an orrery) took 24,793 tokens instead of 65,334 and cost $1.21 instead of $2.29. That was one run each with an earlier build of this version, and they were used for improvements too.
+- The pictures are close, not the same. With Python the whisky has a warmer color and the rug a real pile.
+
+The scenes are in `examples` as Claude left them, 44 lines for [the whisky](examples/whisky.txt) and 100 for [the living room](examples/living-room.txt), with [the prompts](examples/prompts.md). To build one yourself:
+
+```sh
+blendpeek build examples/whisky.txt -o whisky.blend --render whisky.png
+```
 
 ## Using it with AI agents
 
-Add this to your `CLAUDE.md`, `AGENTS.md` or other agent instructions:
+The norepeat plugin does this by itself. Without it, add this to your `CLAUDE.md`, `AGENTS.md` or other agent instructions:
 
 ```markdown
 ## Blender files
@@ -264,12 +329,12 @@ Add this to your `CLAUDE.md`, `AGENTS.md` or other agent instructions:
 - `blendpeek show file.blend object:Name loc rot size`: raw stored fields the overview leaves out
 - `blendpeek diff old.blend new.blend`: what changed
 - `blendpeek check file.blend`: missing files and common mistakes
-To make a new scene, don't write a bpy script: run `blendpeek syntax` once, write the scene as text,
-then `blendpeek build scene.txt -o scene.blend --render view.png`.
+To make or change one, don't write a bpy script: run `blendpeek syntax` once, then
+`blendpeek build 'TEXT' -o new.blend --render view.png` or `blendpeek edit file.blend 'TEXT'`.
 Add `--json` for machine-readable output.
 ```
 
-If the agent changes files through Blender (a script or an MCP server), have it save a copy first and run `blendpeek diff` afterwards. That checks what actually changed without screenshots or large responses.
+If the agent changes files in another way (a script or an MCP server), have it save a copy first and run `blendpeek diff` afterwards. That checks what actually changed without screenshots or large responses.
 
 ## Git integration
 
@@ -325,8 +390,8 @@ Each file takes 50–120 ms, including process start, on a Windows laptop. On th
 
 ## Limitations
 
-- Only `build` writes `.blend` files, and only new ones: it can't change a file that already has things in it.
-- `build` is tested with Blender 5.3. It covers objects, collections, modifiers, constraints, materials, shader and geometry node trees, instancing, lights, cameras and keyframes. It does not cover armatures and skinning, physics, compositor nodes, the sequencer, or geometry nodes that use bundles and closures.
+- Only `build` and `edit` write files, and they work on files, not on a scene that is open in Blender. If the file is open there too, load it again to see a change.
+- `build` and `edit` are tested with Blender 5.3. They cover objects, collections, modifiers, constraints, materials, shader and geometry node trees, instancing, lights, cameras and keyframes. They do not cover armatures and skinning, sculpting, physics, compositor nodes, the sequencer, or geometry nodes that use bundles and closures.
 - Not every node tree can be rebuilt from its text. Of 158 trees from 23 files, most of them Blender's own assets, 114 could be built again and 111 of those printed the same text afterwards. The others mostly use bundles and closures, need an image that isn't there, or have panels inside panels.
 - It shows what is saved, not what Blender computes. Modifier and Geometry Nodes results, driver values and simulation caches are not evaluated, so mesh counts are those of the base mesh.
 - Linked data appears as a reference to its library. Run blendpeek on the library file for the details.
@@ -339,21 +404,23 @@ Each file takes 50–120 ms, including process start, on a Windows laptop. On th
 
 A `.blend` file is a memory dump of Blender's data structures: a header, then blocks of struct data, then the SDNA, a catalog of every struct's fields, types and sizes in that Blender version. blendpeek parses the SDNA and reads every field by name rather than by fixed offset, so one binary handles files from many Blender versions. Where a field was renamed between versions, it tries both names (`totvert|verts_num`). Pointers are matched to blocks by their stored addresses, which is how references between objects, meshes, materials and node trees are followed.
 
-`build` works differently: writing a file that every Blender version accepts is Blender's job. blendpeek checks the text, works out copies and placement, and runs Blender in the background to create the data and save it. Then it reads the new file back and reports what is in it.
+`build` and `edit` work differently: writing a file that every Blender version accepts is Blender's job. blendpeek checks the text, works out copies and placement, and runs Blender in the background to create the data and save it. Then it reads the new file back and reports what is in it or what is different.
 
 ## Development
 
+In the folder of the whole repository:
+
 ```sh
-cargo test
+cargo test -p blendpeek
 ```
 
 Tests that build files are skipped if Blender isn't installed. This runs unit tests, CLI tests, exact-output tests on the fixtures, and synthetic tests: legacy headers in every pointer size and byte order, truncated files, and randomly corrupted files. For a longer corruption run, give rounds, seed and fixture:
 
 ```sh
-BLENDPEEK_FUZZ="5000 42 features.blend" cargo test --release --test synthetic corrupted
+BLENDPEEK_FUZZ="5000 42 features.blend" cargo test -p blendpeek --release --test synthetic corrupted
 ```
 
-Regenerating the fixtures and the node default table needs Blender 5.x:
+Regenerating the fixtures and the node default table needs Blender 5.x, in the `blendpeek` folder:
 
 ```sh
 blender -b --factory-startup --python fixtures/make_fixtures.py -- fixtures

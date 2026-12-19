@@ -1,6 +1,0 @@
-/target
-# Blender backups and temporary saves
-*.blend1
-*.blend2
-*.blend@
-__pycache__/

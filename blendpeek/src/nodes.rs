@@ -977,11 +977,32 @@ pub fn shader_digest(t: &TreeInfo) -> String {
             let Some(l) = t.links.iter().find(|l| l.to_node == out.name && l.to_socket == sock && !l.muted) else {
                 continue;
             };
-            let Some(src) = by_name.get(l.from_node.as_str()) else { continue };
+            let Some(mut src) = by_name.get(l.from_node.as_str()) else { continue };
+            // Of a mix the main shader says the most.
+            let mut others = String::new();
+            if src.idname == "ShaderNodeMixShader" {
+                let into = |l: &&LinkInfo| l.to_node == src.name && l.to_socket.starts_with("Shader");
+                let mut mixed: Vec<&&NodeInfo> =
+                    t.links.iter().filter(into).filter_map(|l| by_name.get(l.from_node.as_str())).collect();
+                if let Some(i) = mixed.iter().position(|n| n.idname == "ShaderNodeBsdfPrincipled") {
+                    src = mixed.remove(i);
+                    others = mixed.iter().map(|n| format!(" mixed with {}", node_kind_text(n))).collect();
+                }
+            }
             let ins = key_inputs(t, src);
             let mut s = node_kind_text(src);
-            if !ins.is_empty() {
+            // A material that blendpeek made from one word, such as `wood`.
+            let paint = by_name.get("Paint").filter(|p| by_name.contains_key("Along") && p.label.is_some());
+            if let Some((p, word)) = paint.and_then(|p| Some((p, p.label.as_ref()?))) {
+                let color = key_inputs(t, p).into_iter().find(|i| i.starts_with("Color="));
+                let plain = ins.iter().filter(|i| !i.contains("<-") && !i.starts_with('+'));
+                let says: Vec<String> = color.into_iter().chain(plain.cloned()).collect();
+                s = format!("{word}{{{}}}", says.join(", "));
+            } else if !ins.is_empty() {
                 s.push_str(&format!("{{{}}}", ins.join(", ")));
+            }
+            if paint.is_none() {
+                s.push_str(&others);
             }
             parts.push(if sock == "Surface" { s } else { format!("{} {}", sock.to_lowercase(), s) });
         }

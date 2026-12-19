@@ -258,7 +258,7 @@ fn the_blender_tip_names_the_program_and_comes_once() {
     let program = PathBuf::from(env!("CARGO_BIN_EXE_norepeat"))
         .with_file_name(format!("blendpeek{}", std::env::consts::EXE_SUFFIX));
     assert!(
-        tip.contains(&program.display().to_string()) && tip.contains("apply_patch"),
+        tip.contains(&program.display().to_string()) && !tip.contains("three levels above"),
         "{tip}"
     );
     assert_eq!(say("now make the blender tree taller"), None);
@@ -270,7 +270,7 @@ fn the_blender_tip_names_the_program_and_comes_once() {
     assert!(out["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap()
-        .contains("blendpeek syntax"));
+        .contains("blendpeek edit room.blend 'TEXT'"));
     assert_eq!(c.shell("blender -b --python make.py", "ok"), None);
 }
 
