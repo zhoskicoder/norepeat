@@ -190,7 +190,7 @@ What is different in Codex:
 - **What is covered.** Shell commands and connector (MCP) tools that return plain text. What Codex wrote with `apply_patch` counts as seen.
 - **How a result is shortened.** Codex doesn't let a hook change a result, only put its own message in the result's place. norepeat uses that, so Codex's list of hooks shows it as having stopped the result. The work goes on as usual.
 - **No exit code.** A shortened shell result doesn't show the command's exit code or timing. A result with nothing to leave out is untouched and shows both.
-- **Blender.** The skill is `$blender`. Codex doesn't put the plugin's programs on the path, so the hint gives Codex the full path of `blendpeek`.
+- **Blender.** Codex gets the same page on blendpeek when you mention Blender, with the full path of the program, because Codex doesn't put a plugin's programs on the path. The skill is `$blender`.
 - **The report.** `norepeat scan --codex` reads Codex's chats in `~/.codex/sessions`, and the `$waste` skill has Codex run it and explain it. Helper agents have chats of their own there, and are counted.
 
 To run `norepeat saved` yourself, use the copy in the plugin's `bin` folder under `~/.codex/plugins/cache/norepeat`. Remove the plugin with `codex plugin remove norepeat@norepeat`.
@@ -231,7 +231,7 @@ Codex runs `norepeat hook --codex` the same way. It has no field for a changed r
 - A line of large output that matters but has none of the trouble words can be left out, and Claude has to read it from the file. How often that happens has not been measured.
 - The jobs and scenes above are few, and were run in one setup. They show a direction, not what you will save.
 - It was tested in live chats run from the terminal, with the version of Claude Code that the desktop app uses too, but not inside the app itself. The report counts chats of both.
-- The plugin's own cost is the rules, about 170 tokens in each chat, the page on blendpeek, about 2,000 tokens in a chat where Blender comes up, and about 10 milliseconds per tool call.
+- The plugin's own cost is the rules, about 170 tokens in each chat, the page on blendpeek, about 2,000 tokens in a chat where Blender comes up, and 10 to 20 milliseconds per tool call.
 - The report reads Claude Code's and Codex's log files, whose formats aren't documented and may change. Its prices are those of December 2026.
 
 ## Similar tools
