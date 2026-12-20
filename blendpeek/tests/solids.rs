@@ -238,13 +238,18 @@ fn melted_parts_flow_into_each_other() {
         ("E: cube .1 at 4 0 0 #a33 | add cube .1 at 4 0 .1 oak | melt .01 | cut sphere r.02 at 4 -.05 0", "x 3.95..4.05, y -0.05..0.05, z -0.05..0.15; closed, 1 piece"),
     ];
     check("melt", &lines);
-    for (line, why) in [
-        ("A: cube 1 | melt", "melt"),
-        ("A: cube 1 | melt 0", "melt can't use '0'; write how round"),
-        ("A: cube 1 | melt .1 soft", "melt can't use 'soft'"),
-        ("A: plane 1 | melt .1", "melt needs a closed shape"),
-        ("A: cube 4 | melt .001", "is too fine for a shape of this size; from 0.0"),
+    // The last two are found by Blender, once the shape is made.
+    let blender = build::find_blender(None).is_ok();
+    for (line, why, needs_blender) in [
+        ("A: cube 1 | melt", "melt", false),
+        ("A: cube 1 | melt 0", "melt can't use '0'; write how round", false),
+        ("A: cube 1 | melt .1 soft", "melt can't use 'soft'", false),
+        ("A: plane 1 | melt .1", "melt needs a closed shape", true),
+        ("A: cube 4 | melt .001", "is too fine for a shape of this size; from 0.0", true),
     ] {
+        if needs_blender && !blender {
+            continue;
+        }
         let out = Command::new(env!("CARGO_BIN_EXE_blendpeek"))
             .args(["build", line, "-o", "never.blend"])
             .current_dir(std::env::temp_dir())
