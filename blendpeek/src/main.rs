@@ -78,6 +78,8 @@ struct MakeArgs {
     /// Camera to render from (default: the scene's).
     #[arg(long, value_name = "NAME", requires = "render")]
     render_camera: Option<String>,
+    #[arg(skip)]
+    near: Option<String>,
     /// Replace files that already exist.
     #[arg(long, short)]
     force: bool,
@@ -118,6 +120,44 @@ struct EditArgs {
     /// With -o, the file itself stays as it is.
     #[command(flatten)]
     make: MakeArgs,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// The .blend file to change. Blender keeps the old version next to it as .blend1.
+    file: PathBuf,
+    /// The Python code itself, a file with it, or - for standard input (the default). bpy, bmesh, math, random, np,
+    /// Vector, Matrix, Euler, D (bpy.data) and C (bpy.context) are there already, and the file is saved at the end.
+    #[arg(allow_hyphen_values = true)]
+    code: Option<OsString>,
+    /// With -o, the file itself stays as it is.
+    #[command(flatten)]
+    make: MakeArgs,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// The .blend file. It stays as it is.
+    file: PathBuf,
+    /// The picture to write.
+    png: PathBuf,
+    /// Its size, like 640x360 (default: the scene's resolution).
+    size: Option<String>,
+    /// Camera to look through (default: the scene's).
+    #[arg(long, value_name = "NAME")]
+    camera: Option<String>,
+    /// A close-up: only this object and what belongs to it, as the camera sees it.
+    #[arg(long, value_name = "NAME")]
+    near: Option<String>,
+    /// Frame to render (default: the first).
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    frame: Option<i32>,
+    /// Replace a picture that blendpeek didn't make.
+    #[arg(long, short)]
+    force: bool,
+    /// Blender program to use (default: $BLENDER, then PATH, then the usual install folders).
+    #[arg(long, value_name = "PATH")]
+    blender: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -219,10 +259,14 @@ enum Cmd {
     Build(BuildArgs),
     /// Change a .blend with the same kind of text: lines about what is in it, and new ones. Needs Blender installed.
     Edit(EditArgs),
+    /// Run Python on a .blend, for what the text has no words for. Saves it and says what is different. Needs Blender installed.
+    Run(RunArgs),
+    /// Take a picture of a .blend: blendpeek render room.blend view.png 640x360 --camera Side. Needs Blender installed.
+    Render(RenderArgs),
     /// How to write the text for `build` and `edit`, on one short page.
     Syntax {
-        /// Print the second page instead: random copies, keys, constraints, node trees and more.
-        #[arg(value_parser = ["more"])]
+        /// Print another page instead. more: random copies, keys, constraints, node trees. photo: pictures that look real.
+        #[arg(value_parser = ["more", "photo"])]
         page: Option<String>,
     },
     /// SDNA struct definitions stored in the file (for debugging and `show`).
@@ -237,8 +281,10 @@ enum Cmd {
     Blocks { file: PathBuf, filter: Option<String> },
 }
 
-const SUBCOMMANDS: &[&str] =
-    &["summary", "nodes", "show", "deps", "diff", "check", "ids", "build", "edit", "syntax", "dna", "blocks", "help"];
+const SUBCOMMANDS: &[&str] = &[
+    "summary", "nodes", "show", "deps", "diff", "check", "ids", "build", "edit", "run", "render", "syntax", "dna",
+    "blocks", "help",
+];
 
 fn main() -> ExitCode {
     // `blendpeek file.blend` means `blendpeek summary file.blend`.
@@ -501,12 +547,32 @@ fn run(cmd: Cmd) -> Res<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Build(a) => build_cmd(&a),
-        Cmd::Edit(args) => edit_cmd(&args),
+        Cmd::Edit(args) => edit_cmd(&args, false),
+        Cmd::Run(a) => edit_cmd(&EditArgs { file: a.file, text: a.code, make: a.make }, true),
+        Cmd::Render(a) => edit_cmd(
+            &EditArgs {
+                file: a.file,
+                text: Some(OsString::new()),
+                make: MakeArgs {
+                    output: Vec::new(),
+                    render: Some(a.png),
+                    render_size: a.size,
+                    render_frame: a.frame,
+                    render_camera: a.camera,
+                    near: a.near,
+                    force: a.force,
+                    fix: None,
+                    blender: a.blender,
+                },
+            },
+            false,
+        ),
         Cmd::Syntax { page } => {
-            match page {
+            match page.as_deref() {
+                Some("photo") => emit(build::PHOTO)?,
                 Some(_) => emit(build::MORE)?,
                 None => emit(&format!(
-                    "{}\nMore, such as constraints and node trees: blendpeek syntax more",
+                    "{}\nA picture that should look like a photo: blendpeek syntax photo\nConstraints, node trees and more: blendpeek syntax more",
                     build::SYNTAX
                 ))?,
             }
@@ -580,6 +646,20 @@ fn run(cmd: Cmd) -> Res<ExitCode> {
 fn nodes_cmd(file: &Path, query: &str, all: bool, out: &Output) -> Res<ExitCode> {
     let f = open(file)?;
     let ids = Ids::collect(&f);
+    if query.contains(['*', '?']) && !ids.all.iter().any(|e| e.name == query) {
+        // Several, like `Wood*`.
+        let (kind, like) = query.split_once(':').unwrap_or(("", query));
+        let trees = ["material", "nodegroup", "world"].into_iter().filter(|k| kind.is_empty() || *k == kind);
+        let found = trees.flat_map(|k| ids.all.iter().filter(move |e| type_label(&e.code) == k).map(move |e| (k, e)));
+        let found: Vec<_> = found.filter(|(_, e)| !e.placeholder && scene::fits(like, &e.name)).collect();
+        if found.is_empty() {
+            return Err(format!("no material or node group like '{query}'").into());
+        }
+        for (kind, e) in found {
+            let _ = nodes_cmd(file, &format!("{kind}:{}", e.name), all, out)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let e = ids.find(query)?;
     if e.placeholder {
         return Err(format!(
@@ -697,9 +777,9 @@ fn read_text(p: &Path) -> Res<(String, String)> {
     Ok((text, source))
 }
 
-/// Whether an argument is scene text rather than the name of a file with it.
+/// Whether an argument is scene text or code rather than the name of a file with it.
 fn is_text(t: &str) -> bool {
-    t.contains([' ', '\n']) && !t.ends_with(".txt")
+    t.contains([' ', '\n', '(', '=']) && !t.ends_with(".txt") && !t.ends_with(".py")
 }
 
 /// The folder that paths in the text are relative to: that of the text, or where the command runs.
@@ -947,17 +1027,37 @@ fn new_cameras(plan: &serde_json::Value) -> Vec<&str> {
     objects.flat_map(|o| o["copies"].as_array().into_iter().flatten()).filter_map(|c| c["name"].as_str()).collect()
 }
 
-fn print_built(built: &build::Built, render: Option<&Path>) -> Res<()> {
-    // With many objects a picture says more.
-    let (many, count) = (if render.is_some() { 8 } else { 20 }, built.shapes.len());
-    if count > 0 && (count <= many || render.is_none()) {
+/// `file` is where all of it can be seen, if not all is shown.
+fn print_built(built: &build::Built, file: Option<&Path>, render: Option<&Path>) -> Res<()> {
+    // A picture says a lot, but not the sizes.
+    let (many, count) = (if render.is_some() { 12 } else { 20 }, built.shapes.len());
+    if count > 0 {
         emit(&built.shapes.iter().take(many).map(build::Shape::line).collect::<Vec<_>>().join("\n"))?;
         if count > many {
-            emit(&format!("+{} more", count - many))?;
+            let all = file.map(|f| f.display().to_string()).map(|f| if f.contains(' ') { format!("'{f}'") } else { f });
+            let all = all.map_or(String::new(), |f| format!("; all: blendpeek {f}"));
+            emit(&format!("+{} more{all}", count - many))?;
         }
     }
+    let by = built.exposure_by;
+    // As fine as the text writes its own: -.25 stays that.
+    let fine = if ((by * 10.0).round() / 10.0 - by).abs() > 1e-6 { 100.0 } else { 10.0 };
+    let num = |v: f64| blendpeek::fmt::num((v * fine).round() / fine);
+    let white = built.white.map(|w| format!(" and white {w}")).unwrap_or_default();
+    let found = match built.exposure {
+        Some(e) if by == 0.0 => {
+            let fit = if white.is_empty() { "fits" } else { "fit" };
+            Some(format!("exposure {}{white} {fit} its light; scene exposure auto -.5 is darker, .5 brighter", num(e)))
+        }
+        Some(e) => Some(format!("exposure {}: {} fits its light, {} is yours{white}", num(e), num(e - by), num(by))),
+        None => built.white.map(|w| format!("white {w} fits its light")),
+    };
     if let Some(p) = render {
-        emit(&format!("rendered {}", p.display()))?;
+        let found = found.map(|f| format!("; {f}")).unwrap_or_default();
+        let beyond = if built.beyond.is_empty() { String::new() } else { format!("\n{}", built.beyond) };
+        emit(&format!("rendered {}{found}{beyond}", p.display()))?;
+    } else if let Some(f) = found {
+        emit(&f)?;
     }
     Ok(())
 }
@@ -1039,6 +1139,7 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
     let blender = build::find_blender(m.blender.as_deref())?;
     let job = build::Job {
         plan: &plan,
+        code: None,
         file: None,
         base: &base,
         outputs: &outputs,
@@ -1046,6 +1147,7 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
         render_size,
         render_frame: m.render_frame,
         render_camera: m.render_camera.as_deref(),
+        render_near: None,
         compress: a.compress,
     };
     let built = match build::run(&blender, &job)? {
@@ -1053,7 +1155,8 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
         Err(problems) => return Ok(Err(problems)),
     };
     for n in &built.notes {
-        emit(&format!("note, line {}: {}", n.line, n.msg))?;
+        let place = if n.line > 0 { format!(", line {}", n.line) } else { String::new() };
+        emit(&format!("note{place}: {}", n.msg))?;
     }
     for (shown, p) in m.output.iter().zip(&outputs) {
         if !p.is_file() {
@@ -1073,11 +1176,13 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
             emit(&text::render(&s, &TextOpts::default()))?;
         }
     }
-    print_built(&built, m.render.as_deref())?;
+    let file = m.output.iter().find(|p| ext(p) == "blend");
+    print_built(&built, file.map(|p| p.as_path()), m.render.as_deref())?;
     Ok(Ok(()))
 }
 
-fn edit_cmd(a: &EditArgs) -> Res<ExitCode> {
+/// `edit`, or `run` if the text is Python code.
+fn edit_cmd(a: &EditArgs, code: bool) -> Res<ExitCode> {
     let m = &a.make;
     m.check_names()?;
     let arg = a.text.as_ref().map(PathBuf::from);
@@ -1087,26 +1192,32 @@ fn edit_cmd(a: &EditArgs) -> Res<ExitCode> {
         None => m.fix.is_some() || std::io::stdin().is_terminal(),
     };
     let arg = (!none).then(|| arg.unwrap_or_else(|| "-".into()));
-    let waiting = Waiting::new(format!("edit {}", shown(&a.file)), m, Some(&a.file));
+    let waiting = Waiting::new(format!("{} {}", if code { "run" } else { "edit" }, shown(&a.file)), m, Some(&a.file));
     let text = Text::get(arg.as_deref(), m.fix.as_deref(), waiting)?;
-    text.finish(edit_text(a, &text, arg.as_deref()))
+    text.finish(edit_text(a, &text, arg.as_deref(), code))
 }
 
-fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
+fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>, code: bool) -> Tried {
     let m = &a.make;
     let render_size = m.render_size()?;
     let before = summarize(&open(&a.file)?, true);
-    let plan = match scene::parse_edit(&text.src, scene::Existing::of(&before)) {
+    let plan = match scene::parse_edit(if code { "" } else { &text.src }, scene::Existing::of(&before)) {
         Ok(p) => p,
         Err(problems) => return Ok(Err(problems)),
     };
     let empty = text.src.trim().is_empty();
     if empty && m.output.is_empty() && m.render.is_none() {
-        return Err("no changes; write them after the file, like blendpeek edit a.blend 'Table: at 0 0 1'".into());
+        return Err(if code {
+            "no code; write it after the file, like blendpeek run a.blend 'D.objects[\"Table\"].location.z = 1'".into()
+        } else {
+            "no changes; write them after the file, like blendpeek edit a.blend 'Table: at 0 0 1'".into()
+        });
     }
     let mut cameras = new_cameras(&plan);
     cameras.extend(before.objects.iter().filter(|o| o.kind == "camera").map(|o| o.name.as_str()));
     m.check_camera(&cameras, &a.file.display().to_string())?;
+    let near = m.near.as_ref().map(|n| blendpeek::scene::find_objects(&before, n)).transpose()?;
+    let near = near.and_then(|n| n.into_iter().next());
     let (mut outputs, render) = m.targets(None)?;
     let mut shown: Vec<&Path> = m.output.iter().map(PathBuf::as_path).collect();
     let file = build::absolute(&a.file)?;
@@ -1118,6 +1229,7 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
     let base = base_of(arg.unwrap_or(Path::new("-")))?;
     let job = build::Job {
         plan: &plan,
+        code: code.then_some(&text.src),
         file: Some(&file),
         base: &base,
         outputs: &outputs,
@@ -1125,6 +1237,7 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
         render_size,
         render_frame: m.render_frame,
         render_camera: m.render_camera.as_deref(),
+        render_near: near.as_deref(),
         compress: before.file.compression != blendpeek::file::Compression::None,
     };
     let built = match build::run(&blender, &job)? {
@@ -1132,7 +1245,11 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
         Err(problems) => return Ok(Err(problems)),
     };
     for n in &built.notes {
-        emit(&format!("note, line {}: {}", n.line, n.msg))?;
+        let place = if n.line > 0 { format!(", line {}", n.line) } else { String::new() };
+        emit(&format!("note{place}: {}", n.msg))?;
+    }
+    for l in &built.said {
+        emit(l)?;
     }
     for (shown, p) in shown.into_iter().zip(&outputs) {
         if !p.is_file() {
@@ -1179,4 +1296,15 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>) -> Tried {
 
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_is_known_to_the_shortcut_for_summary() {
+        let known = |n: &str| assert!(SUBCOMMANDS.contains(&n), "blendpeek {n} would look for a file of that name");
+        <Cli as clap::CommandFactory>::command().get_subcommands().for_each(|c| known(c.get_name()));
+    }
 }

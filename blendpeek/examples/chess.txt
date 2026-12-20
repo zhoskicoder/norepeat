@@ -1,0 +1,77 @@
+scene 960x540 cycles 128 samples lens .6 white 5500 exposure auto -.2
+world image courtyard .06
+light area 100 size .5x.8 #eaf1ff at -1.5 .42 1.52 aim .1 0 .78
+material Box: boxwood .4 rough .2
+material Rose: rosewood #68331f .4 rough .18
+Room: room 4.2x5x2.6 at 1.05 .9 0 plaster #857c6c | cut cube 1x1.6x1.3 at -1.1 .45 1.6
+Frame: cube .05x1.6x1.3 at -1.08 .45 1.6 #e9e4d8 rough .4 | cut cube 1x.72x.36 at -1.08 .45±.38 1.6 | cut cube 1x.72x.36 at -1.08 .45±.38 1.6±.41
+Floor: planks y 4.2x5 oak wide .14 at 1.05 .9 0
+Table: planks 1.5x.96 oak #785838 rough .38 bump 1.6 worn wide .16 gap .0008 at 0 0 .76 rot 0 0 40
+  Apron: cube 1.36x.82x.09 at 0 0 -.07 oak #785838
+  Leg_{1}: cube .07x.07x.71 at ±.63 ±.36 -.405 oak #785838 | bevel .004 seg 2
+Board: cube .4x.4x.018 on Table at 0 0 rot 0 0 40 walnut .5 rough .32 | bevel .003 seg 4
+  Inlay: cube .365x.365x.003 at 0 0 .0076 maple .4 rough .32
+  Field_{row}_{col} x8x8: cube .0449x.0449x.003 step .045 .045 centered at 0 0 .0077 walnut .4/maple .4 rough .3
+  KingW: lathe 0,0 .0182,0 (.0188,.0002) .019,.0009 .019,.0048 (.0185,.0088) .016,.0112 .016,.0126 (.0105,.02) .008,.035 (.0067,.046) .0064,.0555 .0064,.0561 .012,.0576 (.0128,.0586) .012,.0596 .0078,.0608 .0096,.0621 (.0101,.0628) .0094,.0636 .007,.0644 (.0076,.071) .0112,.078 (.0115,.0785) .0112,.079 (.0082,.0817) .003,.0828 0,.083 at .1125 -.1575 .0092 rot 0 0 -28 Box
+    CrossW: prism y -.0024,.0824 .0024,.0824 .0011,.088 .0046,.0868 .0046,.0916 .0011,.0904 .0023,.095 -.0023,.095 -.0011,.0904 -.0046,.0916 -.0046,.0868 -.0011,.088 h.0034 Box | bevel .0005 seg 3
+  KingB: copy KingW at .1575 .1575 .0092 rot 0 0 -50 Rose
+    CrossB: copy CrossW at 0 0 0 Rose
+  QueenW: lathe 0,0 .0177,0 (.0183,.0002) .0185,.0009 .0185,.0045 (.018,.0082) .0155,.0104 .0155,.0118 (.01,.019) .0074,.033 (.0061,.043) .0058,.051 .0058,.0516 .0112,.053 (.0119,.0539) .0112,.0548 .0072,.056 .0088,.0572 (.0092,.0578) .0086,.0585 .0064,.0592 (.0068,.066) .0108,.0745 .0108,.0757 .0092,.0757 .0086,.0744 (.006,.0775) .0018,.0788 (.0025,.0805) 0,.083 at -.0675 -.1125 .0092 Box | cut sphere r.0022 x8 ring .0104 at 0 0 .0766
+  QueenB: copy QueenW at .0225 .1125 .0092 rot 0 0 33 Rose
+  RookW: lathe 0,0 .0157,0 (.0163,.0002) .0165,.0008 .0165,.004 (.0161,.0072) .0138,.0092 .0138,.0104 (.0108,.0145) .0095,.022 (.0088,.03) .0092,.0372 .0092,.0378 .012,.0388 (.0125,.0395) .012,.0402 .0108,.041 (.0112,.043) .0132,.045 .0132,.054 .0098,.054 .0098,.049 0,.049 at -.0675 -.1575 .0092 rot 0 0 17 Box | cut cube .008x.003x.008 x6 ring .0115 at 0 0 .0535
+  RookB: copy RookW at -.0225 .1575 .0092 rot 0 0 40 Rose
+  BishopW: lathe 0,0 .0157,0 (.0163,.0002) .0165,.0008 .0165,.004 (.0161,.0072) .0138,.0092 .0138,.0104 (.009,.016) .0066,.027 (.0055,.035) .0052,.041 .0052,.0416 .0098,.0428 (.0104,.0436) .0098,.0444 .0062,.0456 .0074,.0466 (.0078,.0472) .0072,.0479 .0056,.0486 (.0092,.054) .0068,.061 (.0046,.0635) .002,.0652 (.0028,.0672) 0,.07 at -.1125 -.0675 .0092 rot 0 0 -60 Box | cut cube .012x.03x.0012 rot 0 -50 0 at .0055 0 .0595
+  BishopB: copy BishopW at .1575 .0225 .0092 rot 0 0 -70 Rose
+  KnightW: prism y -.0115,.0125 .0115,.0125 (.0135,.02) .0095,.028 (.0055,.033) .004,.038 (.0075,.0378) .011,.0362 (.0138,.0352) .0155,.037 .0156,.0377 .0138,.0384 .0164,.039 (.0185,.0415) .017,.0445 (.0122,.05) .0098,.055 (.0085,.059) .005,.0608 -.001,.0608 (-.0058,.0605) -.0065,.0555 (-.0108,.054) -.0105,.0485 (-.0145,.0462) -.013,.0405 (-.0165,.0375) -.014,.032 (-.0165,.0285) -.0135,.024 (-.015,.0195) -.0115,.0125 h.003 at .0675 -.0675 .0092 rot 0 0 150 Box | puff .0075 | add sphere r.0068 at .0035 0 .0465 | add sphere r.0014 at .0078 ±.0052 .0525 | add cone r.0022 .0003 h.009 at .002 ±.0034 .0625 | cut sphere r.0009 at .0163 ±.0032 .0425 | melt .001 | add lathe 0,0 .0157,0 (.0163,.0002) .0165,.0008 .0165,.004 (.0161,.0072) .0138,.0092 .0138,.0104 (.013,.0125) .0122,.0135 0,.0135
+  KnightB: copy KnightW at .0675 .0675 .0092 rot 0 0 -72 Rose
+  PawnW1: lathe 0,0 .0138,0 (.0143,.0002) .0145,.0008 .0145,.0032 (.0141,.0058) .012,.0074 .012,.0084 (.0085,.012) .0062,.019 (.0052,.0245) .0048,.029 .0048,.0296 .008,.0306 (.0086,.0313) .008,.032 .005,.0326 (.0085,.0395) 0,.048 at -.1575 -.0675 .0092 Box
+  PawnW2: copy PawnW1 at -.1125 -.1125 .0092 rot 0 0 50
+  PawnW3: copy PawnW1 at .0675 -.1125 .0092 rot 0 0 130
+  PawnW4: copy PawnW1 at .1125 -.1125 .0092 rot 0 0 200
+  PawnW5: copy PawnW1 at .1575 -.0675 .0092 rot 0 0 290
+  PawnB1: copy PawnW1 at -.1575 .0675 .0092 rot 0 0 10 Rose
+  PawnB2: copy PawnW1 at -.1125 .0675 .0092 rot 0 0 70 Rose
+  PawnB3: copy PawnW1 at .0675 .1125 .0092 rot 0 0 100 Rose
+  PawnB4: copy PawnW1 at .1125 .1125 .0092 rot 0 0 220 Rose
+  PawnB5: copy PawnW1 at .1575 .0675 .0092 rot 0 0 310 Rose
+TakenKnight: copy KnightW on Table at .2565 .0687 rot 0 0 212 Rose
+TakenPawnB: copy PawnW1 on Table at .3135 .0577 rot 0 0 80 Rose
+TakenBishop: copy BishopW on Table at .2985 .0057 rot 0 0 -100 Box
+TakenPawnW: copy PawnW1 on Table at .293 -.084 rot 0 99 -16 Box
+Clock: cube .2x.052x.112 at .325 .302 on Table rot 0 0 -14 mahogany #4a2416 rough .3 | bevel .007 seg 5
+  Plinth: cube .216x.066x.012 at 0 0 -.05 mahogany #4a2416 rough .3 | bevel .003 seg 3
+  Button_{1}: cylinder r.0055 h.014 at ±.052 0 .06 brass rough .25 | bevel .0015 seg 3
+  DialL: cylinder r.037 h.002 at -.047 -.0265 .004 rot 90 0 0 #f3eee0 rough .25
+    RimL: torus r.0375 .003 brass rough .22
+    Num12L: text "12" .011 extrude .0001 at 0 .0245 .0012 #111
+    Num3L: text "3" .011 extrude .0001 at .0245 0 .0012 #111
+    Num6L: text "6" .011 extrude .0001 at 0 -.0245 .0012 #111
+    Num9L: text "9" .011 extrude .0001 at -.0245 0 .0012 #111
+    HoursL x12: cube .006x.0014x.0003 ring .0305 at 0 0 .0011 #111
+    MinutesL x60: cube .002x.0004x.0003 ring .0345 at 0 0 .0011 #111
+    HourL: prism -.0016,-.005 .0016,-.005 .0012,.014 0,.019 -.0012,.014 h.0004 at 0 0 .002 rot 0 0 62 #111
+    MinuteL: prism -.0011,-.007 .0011,-.007 .0008,.02 0,.0285 -.0008,.02 h.0004 at 0 0 .0026 rot 0 0 -38 #111
+    HubL: cylinder r.0018 h.003 at 0 0 .002 brass
+    FlagL: prism -.001,0 .001,0 .0032,-.011 -.0005,-.011 h.0004 at -.001 .032 .002 rot 0 0 8 #b3201a
+  DialR: cylinder r.037 h.002 at .047 -.0265 .004 rot 90 0 0 #f3eee0 rough .25
+    RimR: torus r.0375 .003 brass rough .22
+    Num12R: text "12" .011 extrude .0001 at 0 .0245 .0012 #111
+    Num3R: text "3" .011 extrude .0001 at .0245 0 .0012 #111
+    Num6R: text "6" .011 extrude .0001 at 0 -.0245 .0012 #111
+    Num9R: text "9" .011 extrude .0001 at -.0245 0 .0012 #111
+    HoursR x12: cube .006x.0014x.0003 ring .0305 at 0 0 .0011 #111
+    MinutesR x60: cube .002x.0004x.0003 ring .0345 at 0 0 .0011 #111
+    HourR: prism -.0016,-.005 .0016,-.005 .0012,.014 0,.019 -.0012,.014 h.0004 at 0 0 .002 rot 0 0 58 #111
+    MinuteR: prism -.0011,-.007 .0011,-.007 .0008,.02 0,.0285 -.0008,.02 h.0004 at 0 0 .0026 rot 0 0 -95 #111
+    HubR: cylinder r.0018 h.003 at 0 0 .002 brass
+    FlagR: prism -.001,0 .001,0 .0032,-.011 -.0005,-.011 h.0004 at -.001 .032 .002 rot 0 0 8 #b3201a
+Bookcase: cube 1.7x.32x2 at .95 3.22 on 0 walnut rough .5 | cut cube 1.62x.32x.34 x5 step 0 0 .38 at .95 3.18 .24
+  BooksA x30: cube .038x.2x.25 step .052 0 0 at -.76 -.02 -.445 rot 0 -2..2 0 scale .85..1.08 #6e2f25/#c9b98f/#2f4a4a/#8a6a35/#3b2c27/#a8a08c/#4c5a38
+  BooksB x30: cube .04x.2x.26 step .052 0 0 at -.75 -.02 -.06 rot 0 -2..2 0 scale .85..1.06 #27384a/#b59a62/#7a3a2a/#d0c6ad/#45372f/#5f6b45
+Armchair: cube .78x.22x.62 at -.62 2.45 .62 velvet #33483c | bevel .07 seg 4 | puff .03
+  ArmL: cube .17x.75x.32 at -.38 -.35 -.12 velvet #33483c | bevel .06 seg 4 | puff .02
+  ArmR: cube .17x.75x.32 at .38 -.35 -.12 velvet #33483c | bevel .06 seg 4 | puff .02
+Cam: camera 85 at .1425 -.998 .955 aim .1425 -.048 .825 | dof KingW 2.6
+Pot: lathe 0,0 .1,0 (.11,.004) .115,.015 .145,.3 at .02 2.95 on 0 terracotta | shell .012 open top | bevel .004 seg 2 top
+  Earth: fill .26 soil
+  Fig: plant fig h.95 at 0 0 .12

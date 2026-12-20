@@ -230,6 +230,64 @@ fn a_camera_line_without_a_name_is_about_the_camera_there_is() {
 }
 
 #[test]
+fn python_for_what_the_text_has_no_words_for() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("python");
+    let file = || std::fs::read(d.0.join("s.blend")).unwrap();
+    assert!(blendpeek(
+        &["build", "Table: cube 2x1x.1 at 0 0 1\nLamp: light point 100 at 0 0 3", "-o", "s.blend"],
+        &d.0
+    )
+    .status
+    .success());
+    let ran = |args: &[&str]| {
+        let out = blendpeek(&[&["run", "s.blend"], args].concat(), &d.0);
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+    // It says what the code printed and what is different.
+    let (ok, said) = ran(&["D.objects['Table'].location.x = 1\nprint('there are', len(D.objects))"]);
+    assert!(ok, "{said}");
+    has(&said, &["there are 2", "saved s.blend", "Table: location (0, 0, 1) -> (1, 0, 1)"]);
+    // A mistake has its line and changes nothing, and that line alone can be sent again.
+    let before = file();
+    let (ok, said) = ran(&["import math\nfor o in D.objects:\n    o.nope = 2\n    o.location.z += 1"]);
+    assert!(!ok && said.contains("line 3: AttributeError: 'Object' object has no attribute 'nope'"), "{said}");
+    assert!(said.contains("blendpeek run s.blend --fix '3: ") && file() == before, "{said}");
+    let (ok, said) = ran(&["--fix", "3: o.location.y = 2"]);
+    assert!(ok, "{said}");
+    has(&said, &["Lamp: location (0, 0, 3) -> (0, 2, 4)", "Table: location (1, 0, 1) -> (1, 2, 2)"]);
+    let before = file();
+    let (ok, said) = ran(&["x = (1"]);
+    assert!(!ok && said.contains("line 1: SyntaxError: '(' was never closed") && file() == before, "{said}");
+    let (ok, said) = ran(&[""]);
+    assert!(!ok && said.contains("no code; write it after the file"), "{said}");
+    // Code without a space is no file name. With -o the file stays as it is.
+    let (ok, said) = ran(&["D.objects['Lamp'].data.energy=5", "-o", "t.blend"]);
+    assert!(ok && file() == before, "{said}");
+    has(&said, &["saved t.blend", "Lamp: light point 100W size 0.05 -> light point 5W size 0.05"]);
+    // What the camera doesn't see is said, and can be taken back.
+    let out = blendpeek(&["edit", "s.blend", "Table: unseen"], &d.0);
+    assert!(text(&out.stdout).contains("unseen"), "{}", text(&out.stdout));
+    let (_, said) = ran(&["print(D.objects['Table'].visible_camera, D.objects['Table'].visible_glossy)"]);
+    assert!(said.starts_with("False True"), "{said}");
+    blendpeek(&["edit", "s.blend", "Table: visible"], &d.0);
+    let (_, said) = ran(&["print(D.objects['Table'].visible_camera)"]);
+    assert!(said.starts_with("True"), "{said}");
+    // From a file, with another mode left on.
+    let code = "arm = D.armatures.new('Rig')\nob = D.objects.new('Rig', arm)\nC.collection.objects.link(ob)\n\
+                C.view_layer.objects.active = ob\nbpy.ops.object.mode_set(mode='EDIT')\n\
+                for i in range(3):\n    b = arm.edit_bones.new('Bone')\n    b.head, b.tail = (0, 0, i), (0, 0, i + 1)\n";
+    std::fs::write(d.0.join("rig.py"), code).unwrap();
+    let (ok, said) = ran(&["rig.py"]);
+    assert!(ok && said.contains("+ Rig: armature 3 bones"), "{said}");
+    // A text is never run.
+    let out = blendpeek(&["edit", "s.blend", "import os"], &d.0);
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+}
+
+#[test]
 fn a_new_picture_may_replace_the_last_one_but_no_other_file() {
     if no_blender() {
         return;
@@ -449,7 +507,7 @@ light point 100 at 3 0 3";
     has(
         &out,
         &[
-            "Point, Point.001: light point 100W -> light point 400W",
+            "Point, Point.001: light point 100W size 0.05 -> light point 400W size 0.05",
             "Sun: light sun strength 3 -> light sun strength 5",
         ],
     );
@@ -484,6 +542,29 @@ Car_{1} x3: cube 1x.5x.3 step 2 0 0 at 0 6 0
     has(&d.ok(&["t.blend"]), &["Tile_0_0 .. Tile_2_3 (12 objects)", "| mats fff / 222\n"]);
     let out = d.ok(&["edit", "t.blend", "Ball_*: #0f0/#00f"]);
     has(&out, &["Ball_1: materials c33 -> 0f0", "Ball_3: materials 36c -> 0f0", "Ball_4: materials c33 -> 00f"]);
+    // A surface may stand before the colors or after them.
+    d.ok(&["build", "Cup_{1} x3: cube 1 step 2 0 0 velvet #a33/#3a6\nTin_{1} x2: cube 1 step 2 0 0 at 0 3 0 metal #a33/#3a6 rough .2", "-o", "c.blend"]);
+    let s = d.ok(&["c.blend", "Cup_*", "Tin_*"]);
+    let mats: Vec<&str> = s.lines().map(|l| l.rsplit("mats ").next().unwrap()).collect();
+    assert_eq!(mats, ["velvet #a33", "velvet #3a6", "velvet #a33", "metal #a33 rough .2", "metal #3a6 rough .2"]);
+}
+
+#[test]
+fn a_drink_is_as_deep_when_an_edit_takes_it_to_cycles() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("deep");
+    let glass = "G: cylinder r.04 h.09 at 0 0 .045 glass | shell .003 open top\n  Rye: fill .035 whisky";
+    d.ok(&["build", glass, "-o", "a.blend"]);
+    d.ok(&["edit", "a.blend", "scene cycles"]);
+    d.ok(&["build", &format!("scene cycles\n{glass}"), "-o", "b.blend"]);
+    let depth = |file| {
+        let nodes = d.ok(&["nodes", file, "whisky"]);
+        nodes.lines().find(|l| l.contains("VolumeAbsorption")).map(String::from)
+    };
+    assert!(depth("a.blend").is_some());
+    assert_eq!(depth("a.blend"), depth("b.blend"));
 }
 
 #[test]

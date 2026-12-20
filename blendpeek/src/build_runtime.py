@@ -1,10 +1,14 @@
 # Builds a scene from a blendpeek plan (JSON) inside Blender.
-# The plan is plain data: nothing in it is ever executed.
+# The plan is plain data: nothing in it is ever executed. Only `blendpeek run` brings code, next to the plan.
+import contextlib
 import difflib
+import io
 import json
 import math
 import os
+import random
 import re
+import traceback
 from collections import Counter
 
 import bmesh
@@ -174,7 +178,8 @@ def set_path(ob, path, v):
     owner, _, last = path.rpartition(".")
     # `set lens=50` means the camera's lens: what the object doesn't have is looked up in its data.
     first = path.split(".")[0]
-    target = ob.data if ob.data and first not in ob.bl_rna.properties and first in ob.data.bl_rna.properties else ob
+    data = getattr(ob, "data", None)
+    target = data if data and first not in ob.bl_rna.properties and first in data.bl_rna.properties else ob
     for part in filter(None, owner.split(".")):
         if part.startswith("_") or not hasattr(target, "bl_rna") or part not in target.bl_rna.properties:
             raise Fail("no property '%s' in %s" % (part, path))
@@ -323,6 +328,15 @@ def set_group_input(mod, name, v):
     return False
 
 
+def group_input(mod, name):
+    for item in mod.node_group.interface.items_tree if mod.node_group else ():
+        if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == name:
+            if hasattr(mod, "properties") and hasattr(mod.properties, "inputs"):
+                return getattr(mod.properties.inputs, item.identifier).value
+            return mod.get(item.identifier)
+    return None
+
+
 def one_of(things, name, kind):
     """What a line about an object in the file means: the thing with that name, or the only one of its kind."""
     if name in things and kind in (None, things[name].type):
@@ -342,6 +356,8 @@ def take_off(things, names, cls, aliases, what, by_pattern):
         if not hit and name != "*" and not by_pattern:
             raise Fail("it has no %s '%s'%s" % (what, name, suggest(name, [m.name for m in things]) if len(things) else ""))
         for m in hit:
+            if what == "modifier" and m.name.startswith(ROOM):
+                m.id_data["ice"] = "left as it is"  # or it would come back at once
             things.remove(m)
 
 
@@ -438,12 +454,16 @@ def load_image(name):
 NODE_PREFIXES = {
     "ShaderNodeTree": ["ShaderNode", "Node"],
     "GeometryNodeTree": ["GeometryNode", "FunctionNode", "ShaderNode", "Node"],
+    "CompositorNodeTree": ["CompositorNode", "FunctionNode", "ShaderNode", "Node"],
 }
 
 
+NODE_CLASSES = {}
+
+
 def node_classes(tree):
-    out = {}
-    for name in dir(bpy.types):
+    out = NODE_CLASSES.setdefault(tree.bl_idname, {})
+    for name in () if out else dir(bpy.types):
         for prefix in NODE_PREFIXES[tree.bl_idname]:
             if name.startswith(prefix) and len(name) > len(prefix):
                 cls = getattr(bpy.types, name)
@@ -579,6 +599,12 @@ def node_settings(node, settings):
                 raise Fail("%s: what is '%s'? Write setting=value" % (node.name, plain(w)))
             continue
         word = w["word"]
+        if word == "image" and hasattr(node, "image") and i < len(settings) and "word" in settings[i]:
+            # `TexEnvironment(image forest)`, `TexImage(image "oak.png")`
+            named = settings[i]["word"]
+            node.image = load_image(named["word"] if is_word(named) else str(plain(named)))
+            i += 1
+            continue
         ramp = getattr(node, "color_ramp", None)
         if ramp is not None:
             for name in ("interpolation", "color_mode"):
@@ -615,6 +641,11 @@ def node_settings(node, settings):
                 i += 1
                 continue
             p = find_prop(node, word, NODE_ALIASES)
+            if p is not None and p.type not in ("BOOLEAN", "COLLECTION") and nxt is not None:
+                # `Attribute(attribute_name "Col")`: the same without the =.
+                done.add(set_prop(node, word, nxt, NODE_ALIASES))
+                i += 1
+                continue
             if p is None or p.type != "BOOLEAN":
                 options = [e.identifier for q in props_of(node) if q.type == "ENUM" for e in q.enum_items]
                 raise Fail("%s has no option '%s'%s" % (node.name, word, suggest(word, options) if options else ""))
@@ -774,15 +805,62 @@ def is_setting(node, key):
     return any(n in (norm(p.identifier), norm(p.name)) for p in props_of(node))
 
 
-def fill_tree(tree, specs, output):
-    """Adds the nodes of one tree. `output` is the node type everything ends in."""
-    tree.nodes.clear()
+def used_nodes(tree):
+    """The nodes that the ends of a tree use, and these."""
+    found = {n for n in tree.nodes if not n.outputs}
+    while True:
+        more = {l.from_node for l in tree.links if l.to_node in found} - found
+        if not more:
+            return found
+        found |= more
+
+
+def same_or_new(tree, old, kind):
+    """The node `old`, or one of another type in its place."""
+    if not kind:
+        return old
+    node = new_node(tree, kind)
+    if node.bl_idname == old.bl_idname:
+        tree.nodes.remove(node)
+        return old
+    for sock in old.outputs:
+        for end in [l.to_socket for l in sock.links]:
+            fits = [o for o in node.outputs if o.enabled and (o.name == sock.name or o.type == sock.type)]
+            if fits:
+                tree.links.new(fits[0], end)
+    node.location = old.location
+    tree.nodes.remove(old)
+    return node
+
+
+def source_of(text, made):
+    """`Math.001.Value`: the node with the longest name that fits, and the socket."""
+    name = max((n for n in made if text == n or text.startswith(n + ".")), key=len, default=None)
+    if name is None:
+        guess = text.rpartition(".")[0] or text
+        raise Fail("no node '%s' in this tree%s" % (guess, suggest(guess, made)))
+    key, _, at = text[len(name) + 1:].partition("[")
+    return name, key, int(at[:-1]) if at[:-1].isdigit() else None
+
+
+def fill_tree(tree, specs, output, keep=False):
+    """Adds the nodes of one tree. `output` is the node type everything ends in. With `keep` the tree is one of the
+    file: a line about a node it has changes that node, and the others stay."""
+    there = {n.name: n for n in tree.nodes} if keep else {}
+    used = used_nodes(tree) if keep else set()
+    if not keep:
+        tree.nodes.clear()
     made, sources, chosen = {}, [], {}
     for s in specs:
         s["used"] = [i["socket"] for t in specs for i in t["inputs"] if i.get("from") == s["name"]]
     for s in specs:
         with at_line(s["line"]):
-            node = new_node(tree, s["type"])
+            old = there.get(s["name"])
+            if old is None and not s["type"]:
+                raise Fail("no node '%s' in this tree, and a new one needs a type%s" % (s["name"], suggest(s["name"], there)))
+            node = new_node(tree, s["type"]) if old is None else same_or_new(tree, old, s["type"])
+            if node != old:
+                used.discard(there.pop(s["name"], None))
             node.name = s["name"]
             made[s["name"]] = node
             if s["label"]:
@@ -804,16 +882,26 @@ def fill_tree(tree, specs, output):
             if s["active"] and hasattr(node, "is_active_output"):
                 node.is_active_output = True
     if any(i.get("from") == "Group Input" for s in specs for i in s["inputs"]) and "Group Input" not in made:
-        made["Group Input"] = tree.nodes.new("NodeGroupInput")
+        made["Group Input"] = there.get("Group Input") or tree.nodes.new("NodeGroupInput")
+    made = {**there, **made}
+    for s in specs:
+        for i in s["inputs"]:
+            if "find" in i:
+                with at_line(s["line"]):
+                    i["from"], i["socket"], i["socket_index"] = source_of(i.pop("find"), made)
     for s in sources_first(specs):
         node = made.get(s["name"])
         if node is None:
             continue
         with at_line(s["line"]):
-            follow_types(node, s, chosen.get(s["name"], ()), made)
+            if s["name"] not in there:
+                follow_types(node, s, chosen.get(s["name"], ()), made)
+        # `Shader[0]`, `Shader[1]` of a node whose first input is another one count only those called Shader.
+        own = {norm(i["key"]) for i in s["inputs"] if i["index"] == 0 and i["key"] and len(node.inputs) and norm(node.inputs[0].name) != norm(i["key"])}
         for i in s["inputs"]:
             with at_line(s["line"]):
-                sock = find_socket(node.inputs, i["key"], i["index"], node, "input")
+                among = [k for k in node.inputs if k.enabled and norm(k.name) == norm(i["key"])] if norm(i["key"] or "") in own else node.inputs
+                sock = find_socket(among or node.inputs, i["key"], i["index"], node, "input")
                 if "from" in i:
                     src = made.get(i["from"])
                     if src is None:
@@ -824,25 +912,37 @@ def fill_tree(tree, specs, output):
                         raise Fail("%s.%s can't go into %s.%s" % (src.name, out.name, node.name, sock.name))
                     link.is_muted = i["muted"]
                     sources.append(src)
-                else:
+                elif "value" in i:
+                    unplug(tree, sock)
                     set_socket(sock, i["value"])
     # The last node feeds the output when no output node is written.
-    if output and not any(n.bl_idname == output for n in tree.nodes) and made:
-        loose = [made[s["name"]] for s in specs if s["name"] in made and made[s["name"]] not in sources]
+    ends = sorted((n for n in tree.nodes if n.bl_idname == output), key=lambda n: not getattr(n, "is_active_output", True))
+    if output and made and (not ends or keep and ends[0].name not in [s["name"] for s in specs]):
+        loose = [made[s["name"]] for s in specs if s["name"] in made and s["name"] not in there and made[s["name"]] not in sources]
         want = "SHADER" if output != "NodeGroupOutput" else "GEOMETRY"
         for node in reversed(loose):
-            outs = [o for o in node.outputs if o.enabled and o.type == want]
+            outs = [o for o in node.outputs if o.enabled and o.type == want and not o.is_linked]
             if outs:
-                end = tree.nodes.new(output)
+                end = ends[0] if ends else tree.nodes.new(output)
                 ins = [x for x in end.inputs if x.type == want]
                 if ins:
                     tree.links.new(outs[0], ins[0])
                     made[end.name] = end
                 break
         else:
-            if not ERRORS:
+            if not ERRORS and not keep:
                 raise Fail("nothing feeds the output; end with a node that has a %s output" % want.lower())
-    arrange(tree)
+    if not keep:
+        return arrange(tree)
+    # What only led to something that is gone goes too. The others stay where they are.
+    for n in used - used_nodes(tree) - {made.get(s["name"]) for s in specs}:
+        tree.nodes.remove(n)
+    for s in reversed(specs):
+        node = made.get(s["name"])
+        if node is not None and s["name"] not in there:
+            to = [l.to_node for o in node.outputs for l in o.links]
+            x, y = to[0].location if to else (min((n.location.x for n in tree.nodes), default=0), 0)
+            node.location = (x - 240, y - 60 * [l.from_node for k in (to[0].inputs if to else ()) for l in k.links].index(node) if to else y)
 
 
 def arrange(tree):
@@ -905,7 +1005,7 @@ def make_material(spec):
     if spec["nodes"]:
         if spec["inputs"] and not look:
             raise Fail("give a material either settings or nodes, not both")
-        fill_tree(tree, spec["nodes"], "ShaderNodeOutputMaterial")
+        fill_tree(tree, spec["nodes"], "ShaderNodeOutputMaterial", not new and not look)
         if not look:
             return
         mat.diffuse_color, mat.roughness = look["color"]["color"], look["rough"]
@@ -925,11 +1025,24 @@ def make_material(spec):
             continue
         if not vals:
             raise Fail("'%s' needs a value" % key)
+        if norm(key) == "depth":  # the color is what is left after so many meters
+            mat["depth"] = float(vals[0])
+            continue
         sock = find_socket(bsdf.inputs, MATERIAL_ALIASES.get(norm(key), key), None, bsdf, "input")
         if sock.name == "Emission Color":  # `emission #fff 5`, or `glow 5` in the material's own color
-            numbers = [v for v in vals if isinstance(v, (int, float))]
+            numbers = [v for v in vals if isinstance(v, (int, float)) or isinstance(v, dict) and "range" in v]
             colors = [v for v in vals if v not in numbers]
-            bsdf.inputs["Emission Strength"].default_value = numbers[0] if numbers else 1.0
+            power = bsdf.inputs["Emission Strength"]
+            unplug(tree, power)
+            if numbers and isinstance(numbers[0], dict):
+                each, strength = (tree.nodes.new("ShaderNode" + n) for n in ("ObjectInfo", "MapRange"))
+                strength.inputs["To Min"].default_value, strength.inputs["To Max"].default_value = numbers[0]["range"]
+                tree.links.new(each.outputs["Random"], strength.inputs["Value"])
+                tree.links.new(strength.outputs[0], power)
+                power.default_value = sum(numbers[0]["range"]) / 2
+                arrange(tree)
+            else:
+                power.default_value = numbers[0] if numbers else 1.0
             GLOWING.add(mat.name)
             glow = sock if not colors else glow
             if not colors:
@@ -986,9 +1099,87 @@ def thickness(me, scale):
     return float(abs((a * numpy.cross(b, c)).sum())) / max(area, 1e-20)
 
 
+def clear_through(mat):
+    """Whether light passes through a material, like glass, ice or water."""
+    skin = next((n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None) if mat and mat.node_tree else None
+    return skin is not None and "Transmission Weight" in skin.inputs and skin.inputs["Transmission Weight"].default_value > 0.5
+
+
+ROOM = "Room for "
+
+
+def room_nodes():
+    """Cuts the shape of the ice out of a drink, but a hair's breadth smaller: where both surfaces are one, light would
+    bend and mirror as if there were air between them."""
+    tree = bpy.data.node_groups.get("Room in a drink")
+    if tree is None:
+        tree = bpy.data.node_groups.new("Room in a drink", "GeometryNodeTree")
+        for name, way, kind in (("Geometry", "INPUT", "Geometry"), ("Ice", "INPUT", "Object"), ("Drink", "INPUT", "Material"),
+                                ("Inside", "INPUT", "Float"), ("Geometry", "OUTPUT", "Geometry")):
+            tree.interface.new_socket(name, in_out=way, socket_type="NodeSocket" + kind)
+        given, ice, normal, inward, smaller, skin, cut, end = (tree.nodes.new(n) for n in (
+            "NodeGroupInput", "GeometryNodeObjectInfo", "GeometryNodeInputNormal", "ShaderNodeVectorMath", "GeometryNodeSetPosition",
+            "GeometryNodeSetMaterial", "GeometryNodeMeshBoolean", "NodeGroupOutput"))
+        ice.transform_space, inward.operation, cut.operation = "RELATIVE", "SCALE", "DIFFERENCE"
+        if hasattr(cut, "solver") and "MANIFOLD" in [e.identifier for e in cut.bl_rna.properties["solver"].enum_items]:
+            cut.solver = "MANIFOLD"
+        for a, b in ((given.outputs["Ice"], ice.inputs["Object"]), (ice.outputs["Geometry"], smaller.inputs["Geometry"]),
+                     (normal.outputs[0], inward.inputs[0]), (given.outputs["Inside"], inward.inputs["Scale"]),
+                     (inward.outputs[0], smaller.inputs["Offset"]), (smaller.outputs[0], skin.inputs["Geometry"]),
+                     (given.outputs["Drink"], skin.inputs["Material"]), (given.outputs["Geometry"], cut.inputs[0]),
+                     (skin.outputs[0], cut.inputs[1]), (cut.outputs[0], end.inputs[0])):
+            tree.links.new(a, b)
+        arrange(tree)
+    return tree
+
+
+def make_room(scene):
+    """Ice in a drink takes the place of the drink, or light would bend at it as if it were in air."""
+    there = []
+    for ob in scene.objects:
+        for mod in [m for m in ob.modifiers if m.type == "NODES" and m.name.startswith(ROOM) and group_input(m, "Ice") is None]:
+            ob.modifiers.remove(mod)  # an edit took the ice out
+        if ob.type == "MESH" and not ob.hide_render and len(ob.material_slots) and all(clear_through(s.material) for s in ob.material_slots):
+            co = numpy.array([ob.matrix_world @ v.co for v in ob.data.vertices])
+            if len(co) and is_closed(ob.data):
+                there.append((ob, co, box(co)))
+    for drink, _, around in there:
+        for ice, co, b in there:
+            # What holds the drink reaches around it.
+            if ice is drink or ice.data.materials[:] == drink.data.materials[:] or apart(around, b) or (b[0] < around[0] + 1e-5)[:2].all() and (b[1] > around[1] - 1e-5)[:2].all():
+                continue
+            if "ice" in drink or any(m.type == "BOOLEAN" and m.object in (ice, drink) or m.type == "NODES" and m.name.startswith(ROOM)
+                                     and group_input(m, "Ice") in (ice, drink) for m in [*drink.modifiers, *ice.modifiers]):
+                continue
+            to = drink.matrix_world.inverted()
+            some = [to @ Vector(p) for p in co[:: max(len(co) // 300, 1)]]
+            tree = BVHTree.FromPolygons(coords(drink.data).tolist(), [list(p.vertices) for p in drink.data.polygons])
+            # A drink also goes a hair's breadth into the glass it is in.
+            deep = 0.02 * float((b[1] - b[0]).max()) / max(abs(v) for v in drink.matrix_world.to_scale())
+            if sum(tree.find_nearest(p)[3] > deep and within(tree, p) for p in some) < 0.08 * len(some):
+                continue
+            mod = drink.modifiers.new(ROOM + ice.name, "NODES")
+            mod.node_group = room_nodes()
+            set_group_input(mod, "Ice", ice.name)
+            set_group_input(mod, "Drink", drink.material_slots[0].material.name)
+            set_group_input(mod, "Inside", -0.2 * deep)
+
+
+def within(tree, p):
+    """Whether a point is inside of a closed shape: a ray from it crosses the surface an odd number of times."""
+    count, way = 0, Vector((0.123, 0.456, 0.881))
+    while count < 50:
+        hit = tree.ray_cast(p, way)[0]
+        if hit is None:
+            break
+        count += 1
+        p = hit + way * 1e-6
+    return count % 2 == 1
+
+
 def deepen():
     """For Cycles, colored glass and drinks color the light on its way through, the more the longer that is. The color
-    that was given is what comes out on the other side."""
+    that was given is what is left on the other side, or after `depth` meters."""
     deps = bpy.context.evaluated_depsgraph_get() if COLORED else None
     for mat in filter(None, map(bpy.data.materials.get, sorted(COLORED))):
         nodes = mat.node_tree.nodes
@@ -1008,7 +1199,7 @@ def deepen():
         wide = sorted(w for w in wide if w > 0)
         if not wide:
             continue
-        loss = [-math.log(max(v, 0.002)) / wide[len(wide) // 2] for v in color]
+        loss = [-math.log(max(v, 0.002)) / (mat.get("depth") or wide[len(wide) // 2]) for v in color]
         deep = nodes.new("ShaderNodeVolumeAbsorption")
         deep.name = "Depth"
         deep.inputs["Density"].default_value = max(loss)
@@ -1036,7 +1227,9 @@ def material(m):
 
 def lay_grain():
     """What the ready-made materials read: the place of each point in meters, with the longest side of the part along X."""
-    mats = {m for m in bpy.data.materials if m.node_tree and any(getattr(n, "attribute_name", "") == ".grain" for n in m.node_tree.nodes)}
+    mats, mats_round, mats_thin, mats_wall, mats_frame = (
+        {m for m in bpy.data.materials if m.node_tree and any(getattr(n, "attribute_name", "") == a for n in m.node_tree.nodes)}
+        for a in (".grain", ".round", ".thin", ".wall", ".frame"))
     done = set()
     for ob in bpy.data.objects if mats else []:
         me = ob.data
@@ -1044,7 +1237,7 @@ def lay_grain():
             continue
         done.add(me)
         co = coords(me) * numpy.abs(ob.matrix_world.to_scale())
-        size = numpy.ptp(co, axis=0)
+        size = piece_size(me, co)
         co = numpy.roll(co, -int((size > 0.999 * size.max()).argmax()), axis=1)
         grain = me.attributes.get(".grain")
         if grain is not None and (grain.data_type, grain.domain) != ("FLOAT_VECTOR", "POINT"):
@@ -1052,6 +1245,91 @@ def lay_grain():
             grain = None
         grain = grain or me.attributes.new(".grain", "FLOAT_VECTOR", "POINT")
         grain.data.foreach_set("vector", co.astype(numpy.float32).ravel())
+        scale = numpy.abs(ob.matrix_world.to_scale())
+        if mats_round & {s.material for s in ob.material_slots}:
+            lay(me, ".round", "FLOAT_VECTOR", "vector", round_about(coords(me) * scale))
+        if mats_thin & {s.material for s in ob.material_slots}:
+            # A cushion of linen doesn't let light through, as a lampshade does.
+            lay(me, ".thin", "FLOAT", "value", numpy.ones(len(me.vertices)) if thickness(me, scale) < 0.036 else None)
+        if mats_wall & {s.material for s in ob.material_slots}:
+            lay(me, ".wall", "FLOAT_VECTOR", "vector", upright(me, coords(me) * scale), "CORNER")
+        if mats_frame & {s.material for s in ob.material_slots}:
+            lay(me, ".frame", "FLOAT_VECTOR", "vector", framed(me, coords(me) * scale), "CORNER")
+
+
+def lay(me, name, kind, key, data, domain="POINT"):
+    """Writes an attribute of the points or of the corners, or takes it off."""
+    old = me.attributes.get(name)
+    if old is not None:
+        me.attributes.remove(old)
+    if data is not None:
+        me.attributes.new(name, kind, domain).data.foreach_set(key, data.astype(numpy.float32).ravel())
+
+
+def framed(me, co):
+    """For a painting: how far across it and how high each corner of a face is, from 0 to 1, and its width for its height."""
+    uv, of, start, size = on_faces(me, co)
+    axis = numpy.repeat(abs(normals(me)).argmax(axis=1), size)
+    low, wide = co.min(axis=0), numpy.maximum(numpy.ptp(co, axis=0), 1e-9)
+    a, b = numpy.where(axis == 0, 1, 0), numpy.where(axis == 2, 1, 2)
+    return numpy.stack([(uv[:, 0] - low[a]) / wide[a], (uv[:, 1] - low[b]) / wide[b], wide[a] / wide[b]], axis=1)
+
+
+def upright(me, co):
+    """For rows of bricks: how far along its wall each corner of a face is and how high, or where on a floor."""
+    uv, of, start, size = on_faces(me, co)
+    way = normals(me).astype(numpy.float64)
+    if len(numpy.unique(way.round(2), axis=0)) <= 64:
+        # A roof has its rows along it, as far apart as they are.
+        flat = numpy.hypot(way[:, 0], way[:, 1])
+        slope = (flat > 0.02) & (flat < 0.999)
+        along = numpy.stack([-way[:, 1], way[:, 0], flat * 0], axis=1) / numpy.maximum(flat, 1e-9)[:, None]
+        up = numpy.cross(way, along)
+        slope, along, up = (numpy.repeat(v, size, axis=0) for v in (slope, along, up))
+        uv[slope] = numpy.stack([(co[of] * along).sum(axis=1), (co[of] * up).sum(axis=1)], axis=1)[slope]
+    p = round_about(co)
+    if p is not None and numpy.allclose(numpy.diff(p[:, 0]), numpy.diff(co[:, 2]), atol=1e-5):
+        # Around a tower or a chimney.
+        far, turned = numpy.hypot(p[:, 1], p[:, 2]), numpy.arctan2(p[:, 2], p[:, 1])
+        mid = co[of] - (co.min(axis=0) + co.max(axis=0)) / 2
+        middle = numpy.arctan2(numpy.add.reduceat(mid[:, 1], start), numpy.add.reduceat(mid[:, 0], start))
+        middle = numpy.repeat(middle, size)
+        own = numpy.arctan2(mid[:, 1], mid[:, 0]) - middle
+        around = (middle + (own + math.pi) % math.tau - math.pi) * far.max()
+        side = numpy.repeat(abs(normals(me)[:, 2]) < 0.7, size)
+        uv[side, 0] = around[side]
+    return numpy.column_stack([uv, numpy.zeros(len(uv))])
+
+
+def normals(me):
+    n = numpy.empty(len(me.polygons) * 3, dtype=numpy.float32)
+    me.polygons.foreach_get("normal", n)
+    return n.reshape(-1, 3)
+
+
+def piece_size(me, co):
+    """How large a part is, or on average one board of it."""
+    piece = me.attributes.get(".piece")
+    if piece is None or piece.data_type != "FLOAT" or piece.domain != "POINT":
+        return numpy.ptp(co, axis=0)
+    of = numpy.empty(len(me.vertices), dtype=numpy.float32)
+    piece.data.foreach_get("value", of)
+    order = numpy.argsort(of, kind="stable")
+    starts = numpy.flatnonzero(numpy.r_[True, numpy.diff(of[order]) != 0])
+    return (numpy.maximum.reduceat(co[order], starts) - numpy.minimum.reduceat(co[order], starts)).mean(axis=0)
+
+
+def round_about(co):
+    """The points of a shape that was turned, like a cylinder, around X; None if it wasn't."""
+    low, high = co.min(axis=0), co.max(axis=0)
+    size = float((high - low).max())
+    for axis in range(3):
+        p = numpy.roll(co - (low + high) / 2, -axis, axis=1)
+        far = numpy.hypot(p[:, 1], p[:, 2])
+        places, counts = numpy.unique(numpy.round(numpy.stack([p[:, 0], far], axis=1) / size, 4)[far > 0.01 * size], axis=0, return_counts=True)
+        if len(places) and counts[counts >= 16].sum() > 0.7 * counts.sum():
+            return p
+    return None
 
 
 def show_plain():
@@ -1088,21 +1366,37 @@ def feeding(sock, kind):
     return next((l.from_node for l in sock.links if l.from_node.bl_idname == kind), None)
 
 
+def seen_as(tree, bg, bright):
+    """How bright the world is where it is looked at, also through glass; its light stays as it is."""
+    light = bg.inputs["Strength"].default_value
+    unplug(tree, bg.inputs["Strength"])
+    path, clear, eye, mix = (tree.nodes.new("ShaderNode" + n) for n in ("LightPath", "Math", "Math", "MapRange"))
+    clear.operation, eye.operation = "GREATER_THAN", "MAXIMUM"  # seen through glass, not lit through it
+    for a, b in ((path.outputs["Is Transmission Ray"], clear.inputs[0]), (path.outputs["Diffuse Depth"], clear.inputs[1]),
+                 (path.outputs["Is Camera Ray"], eye.inputs[0]), (clear.outputs[0], eye.inputs[1]), (eye.outputs[0], mix.inputs["Value"]),
+                 (mix.outputs[0], bg.inputs["Strength"])):
+        tree.links.new(a, b)
+    mix.inputs["To Min"].default_value, mix.inputs["To Max"].default_value = light, bright
+    for k, n in enumerate((mix, eye, clear, path)):
+        n.location = (bg.location.x - 200 * (k + 1), bg.location.y - 240)
+
+
 def make_world(scene, spec):
-    world = bpy.data.worlds.get(spec["name"]) or (EDIT and scene.world) or bpy.data.worlds.new(spec["name"])
+    old = bpy.data.worlds.get(spec["name"]) or (EDIT and scene.world) or None
+    world = old or bpy.data.worlds.new(spec["name"])
     scene.world = world
     ensure_nodes(world)
     if spec["nodes"]:
-        fill_tree(world.node_tree, spec["nodes"], "ShaderNodeOutputWorld")
+        fill_tree(world.node_tree, spec["nodes"], "ShaderNodeOutputWorld", old is not None)
         return
     bg = next((n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground"), None)
     if bg is None:
         raise Fail("the world has no Background to set; write its nodes instead")
-    turn = None
+    turn = seen = None
     for key, vals in spec["inputs"]:
-        if not vals:
-            raise Fail("'%s' needs a value" % key)
         k = norm(key)
+        if not vals and k != "sky":
+            raise Fail("'%s' needs a value" % key)
         if k == "color":
             unplug(world.node_tree, bg.inputs["Color"])
             set_socket(bg.inputs["Color"], vals[0])
@@ -1119,16 +1413,36 @@ def make_world(scene, spec):
                 unplug(world.node_tree, bg.inputs["Color"])
                 world.node_tree.links.new(env.outputs["Color"], bg.inputs["Color"])
             env.image = load_image(plain(vals[0]))
+            env.interpolation = "Cubic"  # a small one looks out of focus instead of like tiles
             if len(vals) > 1:  # `world image "sky.hdr" .5`
                 bg.inputs["Strength"].default_value = plain(vals[1])
+        elif k == "sky":  # `world sky 30 .04 rot 90`: how high the sun stands, and on which side
+            if not skies(world):
+                make_sky(world.node_tree, bg)
+            for sky in skies(world) if vals else ():
+                sky.sun_elevation = math.radians(plain(vals[0]))
+            if len(vals) > 1:
+                bg.inputs["Strength"].default_value = plain(vals[1])
+        elif k == "haze":  # `world sky 24 haze 2`
+            if not skies(world):
+                raise Fail("haze goes with a sky, as in world sky 24 haze 2")
+            for sky in skies(world):
+                set_haze(sky, plain(vals[0]))
+        elif k == "seen":  # `world image forest .6 seen 2`: the view from a window is brighter than its light
+            seen = plain(vals[0])
         elif k in ("rot", "rotation", "rotate"):  # around Z, or all three
             turn = [0, 0, *map(plain, vals)][-3:]
         else:
-            raise Fail("the world has no setting '%s'; use color, strength, image, rot or nodes" % key)
-    if turn:
+            raise Fail("the world has no setting '%s'; use color, strength, image, sky, haze, seen, rot or nodes" % key)
+    if seen is not None:
+        seen_as(world.node_tree, bg, seen)
+    if turn and skies(world):
+        for sky in skies(world):
+            sky.sun_rotation = math.radians((90 - turn[2]) % 360)
+    elif turn:
         env = feeding(bg.inputs["Color"], "ShaderNodeTexEnvironment")
         if env is None:
-            raise Fail("only a world with an image can be turned")
+            raise Fail("only a world with an image or a sky can be turned")
         place = feeding(env.inputs["Vector"], "ShaderNodeMapping")
         if place is None:
             unplug(world.node_tree, env.inputs["Vector"])
@@ -1140,7 +1454,122 @@ def make_world(scene, spec):
         place.inputs["Rotation"].default_value = [math.radians(v) for v in turn]
 
 
+def skies(world):
+    bg = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    if feeding(bg.inputs["Color"], "ShaderNodeTexEnvironment"):
+        return []
+    return [n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeTexSky"]
+
+
+def set_haze(sky, much):
+    """0 is the clear air of high mountains, 1 a fine summer day, 2 a sun that shines through thin haze, with softer shadows
+    and a paler sky that lights more of them, 3 one that is almost hidden."""
+    way = "air_density", "aerosol_density", "ozone_density", "sun_intensity", "sun_size"
+    days = (1, 1, 1, 1, 0.545), (0.8, 4, 0.9, 0.8, 0.7), (0.5, 8, 1, 0.5, 1.2), (0.5, 10, 1, 0.25, 2.5)
+    for k, key in enumerate(way):
+        v = float(numpy.interp(much, range(4), [d[k] for d in days]))
+        if hasattr(sky, key):
+            setattr(sky, key, math.radians(v) if key == "sun_size" else v)
+
+
+def make_sky(tree, bg):
+    """Blender's sky. It is black below the horizon, where a ground that ends shows it: there the haze goes on."""
+    node = {}
+    for i, (name, kind) in enumerate((("Way", "TexCoord"), ("Apart", "SeparateXYZ"), ("Level", "Math"), ("Along", "CombineXYZ"),
+                                      ("Haze", "TexSky"), ("Sky", "TexSky"), ("Below", "Math"), ("Both", "Mix"))):
+        node[name] = n = tree.nodes.new("ShaderNode" + kind)
+        n.name = n.label = name
+        n.location = (bg.location.x - 180 * (8 - i), bg.location.y)
+    node["Level"].operation, node["Below"].operation, node["Both"].data_type = "MAXIMUM", "LESS_THAN", "RGBA"
+    node["Level"].inputs[1].default_value, node["Below"].inputs[1].default_value = 0.004, 0.004
+    node["Haze"].sun_disc = False
+    mix, (x, y, z) = node["Both"], node["Apart"].outputs
+    unplug(tree, bg.inputs["Color"])
+    for a, b in ((node["Way"].outputs["Generated"], node["Apart"].inputs[0]), (z, node["Level"].inputs[0]), (z, node["Below"].inputs[0]),
+                 (x, node["Along"].inputs[0]), (y, node["Along"].inputs[1]), (node["Level"].outputs[0], node["Along"].inputs[2]),
+                 (node["Along"].outputs[0], node["Haze"].inputs[0]), (node["Below"].outputs[0], mix.inputs[0]),
+                 (node["Sky"].outputs[0], next(s for s in mix.inputs if s.identifier == "A_Color")),
+                 (node["Haze"].outputs[0], next(s for s in mix.inputs if s.identifier == "B_Color")),
+                 (next(s for s in mix.outputs if s.identifier == "Result_Color"), bg.inputs["Color"])):
+        tree.links.new(a, b)
+    for n in (node["Sky"], node["Haze"]):
+        n.sun_elevation, n.sun_rotation = math.radians(30), math.radians(135)  # from the right, in front
+        set_haze(n, 1)
+    bg.inputs["Strength"].default_value = 0.04  # its real one would need a camera's exposure
+
+
 MENU_DEFAULTS = []
+
+
+def compose(scene, tree):
+    """Makes a node group the one that every picture of the scene goes through."""
+    if not hasattr(scene, "compositing_node_group"):
+        raise Fail("compositor node groups need Blender 5 or newer")
+    scene.compositing_node_group = tree
+
+
+def lens(scene, much):
+    """What a real lens and film do to a picture: lights glow a little, the corners are darker, and there is some grain."""
+    old = bpy.data.node_groups.get("Lens")
+    now = getattr(scene, "compositing_node_group", None)
+    if now not in (None, old):
+        raise Fail("the pictures of this scene already go through the node group '%s'" % now.name)
+    if old is not None:
+        bpy.data.node_groups.remove(old)
+    if much <= 0:
+        return
+    tree = bpy.data.node_groups.new("Lens", "CompositorNodeTree")
+    compose(scene, tree)
+    tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    picture, glow, place, away, corners, film, grain, both, dim, end = (tree.nodes.new(n) for n in (
+        "CompositorNodeRLayers", "CompositorNodeGlare", "CompositorNodeImageCoordinates", "ShaderNodeVectorMath", "ShaderNodeMath",
+        "ShaderNodeTexWhiteNoise", "ShaderNodeMath", "ShaderNodeMath", "ShaderNodeVectorMath", "NodeGroupOutput"))
+    for key, v in (("Type", "Bloom"), ("Quality", "High"), ("Smoothness", 0.5), ("Clamp", True), ("Strength", min(0.3 * much, 1)), ("Size", 0.55)):
+        glow.inputs[key].default_value = v
+    fit_glow(scene)
+    away.operation, dim.operation, film.noise_dimensions = "DOT_PRODUCT", "SCALE", "2D"
+    corners.operation = grain.operation = "MULTIPLY_ADD"
+    both.operation = "MULTIPLY"
+    corners.inputs[1].default_value, corners.inputs[2].default_value = -0.2 * min(much, 3), 1
+    grain.inputs[1].default_value, grain.inputs[2].default_value = 0.1 * much, 1 - 0.05 * much
+    for a, b in ((picture.outputs["Image"], glow.inputs["Image"]), (picture.outputs["Image"], place.inputs[0]),
+                 (place.outputs["Uniform"], away.inputs[0]), (place.outputs["Uniform"], away.inputs[1]), (away.outputs["Value"], corners.inputs[0]),
+                 (place.outputs["Pixel"], film.inputs["Vector"]), (film.outputs["Value"], grain.inputs[0]), (corners.outputs[0], both.inputs[0]),
+                 (grain.outputs[0], both.inputs[1]), (glow.outputs["Image"], dim.inputs[0]), (both.outputs[0], dim.inputs["Scale"]),
+                 (dim.outputs[0], end.inputs[0])):
+        tree.links.new(a, b)
+    arrange(tree)
+
+
+def fit_glow(scene):
+    """Only what is burnt out in the picture glows, and a bright sky in a window not more than a lamp: as haze it would
+    lie over everything."""
+    tree = bpy.data.node_groups.get("Lens")
+    for n in tree.nodes if tree else ():
+        if n.bl_idname == "CompositorNodeGlare" and "Maximum" in n.inputs:
+            white = 2**-scene.view_settings.exposure
+            n.inputs["Threshold"].default_value, n.inputs["Maximum"].default_value = 1.5 * white, 5 * white
+
+
+def bunch_light(scene):
+    """Light that glass and drinks bunch up behind them, as it really is. Through a pane it keeps falling the quick way."""
+    panes = set()
+    for ob in scene.objects:
+        size = sorted(ob.dimensions)
+        if ob.type == "MESH" and size[0] < 0.03 * size[1]:
+            panes |= {s.material for s in ob.material_slots}
+    for mat in bpy.data.materials:
+        clear = mat.node_tree and mat.node_tree.nodes.get("Light through")
+        if clear and mat not in panes and clear.outputs[0].links:
+            tree, mix = mat.node_tree, clear.outputs[0].links[0].to_node
+            glass, end = mix.inputs[1].links[0].from_socket, mix.outputs[0].links[0].to_socket
+            way = mix.inputs[0].links[0].from_node
+            for n in (mix, clear, way):
+                tree.nodes.remove(n)
+            tree.links.new(glass, end)
+    c = scene.cycles
+    c.caustics_refractive = c.caustics_reflective = True
+    c.blur_glossy, c.sample_clamp_indirect = 0, 0
 
 
 def make_interface(tree, items, in_out, parent=None):
@@ -1298,12 +1727,21 @@ def round_sides(kind, d):
         r = max(abs(p[0]) for p in d["points"])
     else:
         r = max(d["r"]) if d.get("r") else max(d["size"][:2]) / 2 if d.get("size") else 1
-    return 32 if r <= 1 else 64 if r < 4 else 128
+    return (32 if r <= 1 else 64 if r < 4 else 128) * (4 if FINE and kind != "sphere" else 2 if FINE else 1)
 
 
 def make_mesh(spec, solid=False):
     """The mesh of a shape around its own origin; `solid` closes profiles that end away from the axis."""
     kind, d = spec["kind"], spec["data"]
+    if kind in GROWN:
+        return grown(kind, d, label(spec))
+    if kind == "fill":
+        return contents(spec)
+    if kind == "leaf":
+        parts = Parts()
+        verts, faces, place = blade(*[*(d.get("size") or [0.2, 0.1]), 0.1][:2])
+        parts.add(verts, faces, 0, 0.0, place)
+        return parts.mesh(label(spec))
     radii = d.get("r")
     sides = [int(s) for s in d.get("sides", [])]
     side = sides[0] if sides else round_sides(kind, d)
@@ -1323,7 +1761,13 @@ def make_mesh(spec, solid=False):
     elif kind == "sphere":
         rings = sides[1] if len(sides) > 1 else max(side // 2, 3)
         r = radii[0] if radii else 1
-        bmesh.ops.create_uvsphere(bm, u_segments=max(side, 3), v_segments=rings, radius=r, matrix=identity, calc_uvs=True)
+        if side > 128:
+            # Blender's own leaves a seam open if there are many. And fewer rings do, as it is usually for grooves.
+            rings = sides[1] if len(sides) > 1 else 64
+            turn = [math.pi * i / rings for i in range(1, rings)]
+            raw = revolve([(0, -r), *((r * math.sin(a), -r * math.cos(a)) for a in turn), (0, r)], side)
+        else:
+            bmesh.ops.create_uvsphere(bm, u_segments=max(side, 3), v_segments=rings, radius=r, matrix=identity, calc_uvs=True)
     elif kind == "icosphere":
         if sides and side > 6:
             raise Fail("icosphere sides is the subdivision level, 1 to 6")
@@ -1368,7 +1812,7 @@ def make_mesh(spec, solid=False):
             except ValueError:
                 raise Fail("face %s is used twice or repeats a vertex" % (tuple(f),))
         if kind != "leaf" and (kind != "mesh" or len(raw[1]) > 1):
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            outward(bm)
         box_uv(bm)
     axis = d.get("axis", "z") if kind != "prism" else "z"
     if axis != "z" or d.get("back"):
@@ -1383,6 +1827,122 @@ def make_mesh(spec, solid=False):
     box_fit(me, size)
     if kind == "torus" and size and len(size) == 3:
         me.update()
+    return me
+
+
+def is_liquid(spec):
+    """Whether the first material is smooth like a drink, and not like soil."""
+    first = next(iter(spec.get("mats") or [None]), None)
+    mat = material(first)
+    skin = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat and mat.node_tree else None
+    if skin is None:
+        return False
+    return (mat.roughness if skin.inputs["Roughness"].is_linked else skin.inputs["Roughness"].default_value) < 0.3
+
+
+def contents(spec):
+    """What is in a vessel: all of its inside up to that height, a hair's breadth into its wall, so that no air is between
+    them. A liquid stands a bit higher at the wall."""
+    deep, under = spec["data"]["depth"], spec["copies"][0]["parent"]
+    holder = bpy.data.objects.get(under or "")
+    if under and holder is None and ERRORS:
+        return bpy.data.meshes.new(label(spec))  # what is wrong with the vessel is said already
+    if holder is None or holder.type != "MESH":
+        raise Fail("fill goes under what it is in, indented, or names it: fill Glass %s" % short(deep))
+    bm = bmesh.new()
+    bm.from_mesh(holder.data)
+    if spec.get("stretched"):
+        bm.transform(Matrix.Diagonal((*holder.scale, 1)))
+        if holder.matrix_basis.is_negative:
+            bmesh.ops.reverse_faces(bm, faces=bm.faces)
+    bm.normal_update()
+    b = box(numpy.array([v.co[:] for v in bm.verts]))
+    tree, size = BVHTree.FromBMesh(bm), float((b[1] - b[0]).max())
+    bm.faces.ensure_lookup_table()
+    # From above, where it goes the deepest: the middle of a mug is not the middle of it with its handle.
+    floors = [tree.ray_cast(Vector((*(b[0] + (b[1] - b[0]) * (u, v, 1))[:2], b[1][2] + size)), Vector((0, 0, -1)))
+              for u in (0.5, 0.35, 0.65) for v in (0.5, 0.35, 0.65)]
+    floors = sorted((h for h in floors if h[0] is not None and b[0][2] + 1e-6 * size < h[0].z < b[1][2] - 1e-3 * size), key=lambda h: h[0].z)
+    if not floors:
+        bm.free()
+        raise Fail("'%s' has no hollow that is open at the top" % holder.name)
+    low, start = floors[0][0].z, bm.faces[floors[0][2]]
+
+    def below(level):
+        """The faces that a drink of this height touches, and whether it stays in."""
+        seen, todo = {start}, [start]
+        while todo:
+            for e in todo.pop().edges:
+                if min(v.co.z for v in e.verts) < level - 1e-7 * size:
+                    new = [f for f in e.link_faces if f not in seen]
+                    seen.update(new)
+                    todo += new
+        return seen, min(v.co.z for f in seen for v in f.verts)
+
+    wall, lowest = below(low + deep)
+    inside = lambda z: z > b[0][2] + 1e-6 * size
+    if inside(lowest) and lowest < low - 1e-6 * size:
+        low = lowest
+        wall, lowest = below(low + deep)
+    if not inside(lowest):
+        less, more = 0.0, deep
+        for _ in range(24):
+            mid = (less + more) / 2
+            less, more = (mid, more) if inside(below(low + mid)[1]) else (less, mid)
+        bm.free()
+        raise Fail("'%s' is only %s deep inside" % (holder.name, short(less)))
+    level = low + deep
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f not in wall], context="FACES")
+    bmesh.ops.bisect_plane(bm, geom=[*bm.verts, *bm.edges, *bm.faces], dist=1e-7 * size, plane_co=(0, 0, level), plane_no=(0, 0, 1), clear_outer=True)
+    bm.normal_update()
+    edge = [e for e in bm.edges if len(e.link_faces) == 1]
+    rim = {v for e in edge for v in e.verts}
+    around, after = [], {}
+    for e in edge:
+        for v in e.verts:
+            after.setdefault(v, []).append(e.other_vert(v))
+    v, last = (edge[0].verts[0], None) if edge else (None, None)
+    while v is not None and v not in around[:1] and len(around) < len(rim):
+        around.append(v)
+        v, last = next((w for w in after[v] if w != last and w not in around[1:]), None), v
+    if len(around) != len(rim) or any(len(w) != 2 for w in after.values()):
+        bm.free()
+        raise Fail("what is in '%s' would have no single round surface there" % holder.name)
+    middle = sum((v.co for v in around), Vector()) / len(around)
+    wide = sum((v.co - middle).length for v in around) / len(around)
+    hair = min(max(0.005 * wide, 2e-5), 2e-3)
+    to = {}
+    for v in bm.verts:
+        out = -v.normal
+        if v in rim:
+            out.z = 0
+            out = out.normalized() if out.length > 1e-6 else (v.co - middle).normalized()
+        to[v] = v.co + out * hair, out
+    up = min(0.0016, 0.05 * wide) if is_liquid(spec) else 0
+    rings = [around]
+    for v, (co, _) in to.items():
+        v.co = co
+    if up:
+        far, rows = min(0.008, 0.4 * wide), 9 if FINE else 5
+        wall = []
+        for v in around:
+            lean = sum((f.normal.z for f in v.link_faces), 0.0) / max(len(v.link_faces), 1)
+            wall.append(v.co + Vector((0, 0, up)) + to[v][1] * up * min(max(lean, -1), 1))
+        for i in range(rows + 1):
+            off = far * (i / rows) ** 1.5
+            rise = up * (math.exp(-off / (0.25 * far)) - math.exp(-4)) / (1 - math.exp(-4))
+            rings.append([bm.verts.new((*(p + (middle - p).normalized() * off)[:2], level + rise)) for p in wall])
+    n = len(around)
+    for a, c in zip(rings, rings[1:]):
+        for i in range(n):
+            bm.faces.new((a[i], a[(i + 1) % n], c[(i + 1) % n], c[i]))
+    bm.faces.new(rings[-1])
+    outward(bm)
+    bm.verts.index_update()
+    me = bpy.data.meshes.new(label(spec))
+    me.from_pydata([v.co[:] for v in bm.verts], [], [[v.index for v in f.verts] for f in bm.faces])
+    bm.free()
+    flat_uv(me)
     return me
 
 
@@ -1407,9 +1967,16 @@ def set_data(data, d):
             data.type, data.ortho_scale = "ORTHO", d["ortho"]
         if "clip" in d:
             data.clip_start, data.clip_end = d["clip"]
+        if "shift" in d:
+            data.shift_x, data.shift_y = d["shift"]
+        if "blades" in d:
+            data.dof.aperture_blades = int(d["blades"])
         if "dof" in d:
             data.dof.use_dof = True
-            data.dof.focus_object = bpy.data.objects.get(d["dof"][0])
+            sharp = d["dof"][0]
+            data.dof.focus_object = bpy.data.objects.get(sharp) if isinstance(sharp, str) else None
+            if not isinstance(sharp, str):
+                data.dof.focus_distance = sharp
             data.dof.aperture_fstop = d["dof"][1]
     elif isinstance(data, bpy.types.Light):
         if "strength" in d:
@@ -1422,10 +1989,16 @@ def set_data(data, d):
             data.spot_size = math.radians(d["cone"])
         if "blend" in d:
             data.spot_blend = d["blend"]
+        if "spread" in d:
+            if data.type != "AREA":
+                raise Fail("only an area light has a spread")
+            data.spread = math.radians(d["spread"])
         if size and data.type == "AREA":
             data.size = size[0]
             if len(size) > 1:
                 data.shape, data.size_y = "RECTANGLE", size[1]
+            if data.node_tree and data.node_tree.nodes.get("Softbox"):
+                softbox(data)
         elif size and data.type == "SUN":
             data.angle = math.radians(size[0])
         elif size:
@@ -1446,6 +2019,29 @@ def set_data(data, d):
         for key, attr in (("extrude", "extrude"), ("bevel", "bevel_depth"), ("radius", "bevel_depth")):
             if key in d:
                 setattr(data, attr, d[key])
+
+
+def softbox(light):
+    """As bright as before, but more so in its middle than at its edges, like a real lamp behind cloth: glass, metal and
+    ice show it. (Eevee has no such lights and leaves it out.)"""
+    light.use_nodes = True
+    tree = light.node_tree
+    glow = next((n for n in tree.nodes if n.type == "EMISSION"), None)
+    if not glow:
+        return
+    nodes = [tree.nodes.get(n) for n in ("Where", "From Middle", "Softbox")]
+    if not all(nodes):
+        nodes = [tree.nodes.new(t) for t in ("ShaderNodeNewGeometry", "ShaderNodeVectorMath", "ShaderNodeMapRange")]
+        for n, name, x in zip(nodes, ("Where", "From Middle", "Softbox"), (-640, -440, -240)):
+            n.name, n.location = name, (x, 300)
+        nodes[1].operation, nodes[2].interpolation_type = "DISTANCE", "SMOOTHSTEP"
+        tree.links.new(nodes[0].outputs["Parametric"], nodes[1].inputs[0])
+        tree.links.new(nodes[1].outputs["Value"], nodes[2].inputs["Value"])
+        tree.links.new(nodes[2].outputs["Result"], glow.inputs["Strength"])
+    nodes[1].inputs[1].default_value = (0.5, 0.5, 0)
+    middle, edge = (1.734, 0.26) if light.shape in ("DISK", "ELLIPSE") else (1.998, 0.3)  # 1 on average over the light
+    for key, v in (("From Min", 0), ("From Max", 0.675), ("To Min", middle), ("To Max", edge)):
+        nodes[2].inputs[key].default_value = v
 
 
 def label(spec):
@@ -1469,12 +2065,16 @@ def make_data(spec):
         if d["light"] in ("point", "spot"):
             light.shadow_soft_size = 0.05  # a bulb, with soft shadows
         set_data(light, {"strength": 3 if d["light"] == "sun" else 100, **d})
+        if d["light"] == "area":
+            softbox(light)
         return light
     if kind == "text":
         txt = bpy.data.curves.new(name, "FONT")
         txt.align_y = "CENTER"
         set_data(txt, {"align": "CENTER", **d})
         return txt
+    if kind == "tube" and ("thick" in d or "flat" in d):
+        return swelling(spec)
     if kind == "tube":
         cu = bpy.data.curves.new(name, "CURVE")
         cu.dimensions = "3D"
@@ -1503,6 +2103,1421 @@ def shaded(me, spec):
         if angle < 180:
             me.set_sharp_from_angle(angle=math.radians(angle))
     return me
+
+
+# ------------------------------------------------------------ shapes that are never quite even: boards, pillows, plants, books
+
+LEAVES = {}  # how many the plants have, by their names
+GROWN = ("planks", "pillow", "plant", "branch", "tree", "book", "room", "spoon", "fork", "knife", "napkin", "towel", "bush", "rock", "ice")
+
+
+class Parts:
+    """Pieces that become one mesh, each with its material slot. The ready-made materials read a number that is
+    different for each piece, and where on a leaf a point is."""
+
+    def __init__(self):
+        self.verts, self.faces, self.slots, self.piece, self.leaf, self.hem, self.count, self.leaves = [], [], [], [], [], [], 0, 0
+
+    def add(self, verts, faces, slot=0, piece=0.0, leaf=None, hem=0.0):
+        n = len(verts)
+        self.verts.append(numpy.asarray(verts, dtype=numpy.float64))
+        if isinstance(faces, numpy.ndarray):
+            self.faces += (faces + self.count).tolist()
+        else:
+            self.faces += [tuple(i + self.count for i in f) for f in faces]
+        self.slots += [slot] * len(faces) if isinstance(slot, int) else list(slot)
+        self.piece.append(numpy.broadcast_to(piece, n))
+        self.leaf.append(numpy.zeros((n, 3)) if leaf is None else leaf)
+        self.hem.append(numpy.broadcast_to(hem, n))
+        self.count += n
+
+    def mesh(self, name):
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(numpy.concatenate(self.verts).tolist(), [], self.faces)
+        me.polygons.foreach_set("material_index", self.slots)
+        for name, kind, key, data in ((".piece", "FLOAT", "value", self.piece), (".leaf", "FLOAT_VECTOR", "vector", self.leaf),
+                                      (".hem", "FLOAT", "value", self.hem)):
+            data = numpy.concatenate(data)
+            if data.any():
+                me.attributes.new(name, kind, "POINT").data.foreach_set(key, data.astype(numpy.float32).ravel())
+        flat_uv(me)
+        return me
+
+
+def flat_uv(me):
+    """UVs like those of `box_uv`, quickly for many faces."""
+    me.uv_layers.new(name="UVMap").uv.foreach_set("vector", on_faces(me, coords(me))[0].astype(numpy.float32).ravel())
+
+
+def on_faces(me, co):
+    """Each corner of a face seen straight from its side; the point of each corner, and which corners a face has."""
+    size, start = (numpy.empty(len(me.polygons), dtype=numpy.int32) for _ in range(2))
+    me.polygons.foreach_get("loop_total", size)
+    me.polygons.foreach_get("loop_start", start)
+    of = numpy.empty(len(me.loops), dtype=numpy.int32)
+    me.loops.foreach_get("vertex_index", of)
+    axis = numpy.repeat(abs(normals(me)).argmax(axis=1), size)
+    co, i = co[of], numpy.arange(len(of))
+    return numpy.stack([co[i, numpy.where(axis == 0, 1, 0)], co[i, numpy.where(axis == 2, 1, 2)]], axis=1), of, start, size
+
+
+def unit(v):
+    return v / max(float(numpy.linalg.norm(v)), 1e-12)
+
+
+def skin(line, thick, sides, flat=None):
+    """A pipe along a line that gets thinner the way `thick` does, closed at both ends. `flat` is how high it is for its
+    width."""
+    p = numpy.asarray(line)
+    way = numpy.diff(p, axis=0)
+    way /= numpy.maximum(numpy.linalg.norm(way, axis=1, keepdims=True), 1e-12)
+    u = unit(numpy.cross(way[0], (0, 0, 1) if abs(way[0][2]) < 0.9 else (1, 0, 0)))
+    a = numpy.arange(sides) * math.tau / sides
+    verts, n = [], len(p)
+    for i, (at, r) in enumerate(zip(p, thick)):
+        before, after = way[max(i - 1, 0)], way[min(i, n - 2)]
+        to = unit(before + after)
+        u = unit(u - to * (u @ to))  # carried along without turning
+        ring = r * (numpy.cos(a)[:, None] * u + numpy.sin(a)[:, None] * numpy.cross(to, u) * (1 if flat is None else flat[i]))
+        bend = unit(after - before)  # wider in a corner, so that both sides of it keep their thickness
+        ring += (ring @ bend)[:, None] * bend * (min(1 / max(to @ after, 1e-3), 3) - 1)
+        verts.append(at + ring)
+    faces = [(i * sides + j, i * sides + (j + 1) % sides, (i + 1) * sides + (j + 1) % sides, (i + 1) * sides + j)
+             for i in range(n - 1) for j in range(sides)]
+    faces += [tuple(range(sides))[::-1], tuple(range((n - 1) * sides, n * sides))]
+    return numpy.concatenate(verts), faces
+
+
+def curve_through(values, at):
+    """A round curve through values that are evenly spread over 0..1, and goes nowhere beyond them."""
+    v, n = numpy.asarray(values, dtype=numpy.float64), len(values) - 1
+    step, lean = numpy.diff(v), numpy.zeros(n + 1)
+    for i in range(1, n):
+        if step[i - 1] * step[i] > 0:
+            lean[i] = 2 * step[i - 1] * step[i] / (step[i - 1] + step[i])
+    lean[0], lean[n] = (step[0], step[0]) if n == 1 else (1.5 * step[0] - 0.5 * lean[1], 1.5 * step[-1] - 0.5 * lean[n - 1])
+    i = numpy.minimum((at * n).astype(int), n - 1)
+    t = at * n - i
+    return (v[i] * (1 + 2 * t) * (1 - t) ** 2 + lean[i] * t * (1 - t) ** 2
+            + v[i + 1] * t * t * (3 - 2 * t) + lean[i + 1] * t * t * (t - 1))
+
+
+def swelling(spec):
+    """A tube that gets thicker and thinner on its way, as a mesh."""
+    d = spec["data"]
+    if d.get("closed"):
+        raise Fail("a tube whose ends meet has one radius")
+    ob = bpy.data.objects.new("bench", make_data({**spec, "data": {"points": d["points"], "radius": 0}, "solid": None}))
+    bench().collection.objects.link(ob)
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(evaluate()))
+    curve, p = ob.data, coords(me)
+    bpy.data.objects.remove(ob)
+    bpy.data.curves.remove(curve)
+    bpy.data.meshes.remove(me)
+    way = numpy.append(0, numpy.linalg.norm(numpy.diff(p, axis=0), axis=1).cumsum())
+    if way[-1] <= 0:
+        raise Fail("the points of the tube are all in one place")
+    thick = numpy.array(d.get("thick", [1, 1]))
+    n = len(thick) - 1
+    more = numpy.linspace(0, way[-1], max(12 * n, 48) + 1)
+    # Not so near to a corner that its inner side would fold.
+    ahead = numpy.diff(p, axis=0) / numpy.maximum(numpy.diff(way), 1e-12)[:, None]
+    half = numpy.arccos(numpy.clip((ahead[1:] * ahead[:-1]).sum(axis=1), -1, 1)) / 2
+    for corner, wide in zip(way[1:-1], d["radius"] * numpy.tan(numpy.minimum(half, 1.4))):
+        more = more[abs(more - corner) > wide * 1.02]
+    at = numpy.unique((numpy.concatenate([more, way]) / way[-1]).round(6))
+    line = numpy.stack([numpy.interp(at, way / way[-1], p[:, k]) for k in range(3)], axis=1)
+    r, flat = numpy.maximum(curve_through(thick, at), 1e-4), d.get("flat")
+    if flat:
+        flat = numpy.maximum(curve_through(thick * flat, at), 1e-4) / r
+    parts = Parts()
+    parts.add(*skin(line, r * d["radius"], max(int(d.get("sides", [24])[0]), 3), flat))
+    return shaded(parts.mesh(label(spec)), {"shade": 60})
+
+
+def along(line, t):
+    """The point and the direction at a share of a line's length."""
+    p = numpy.asarray(line)
+    i = min(int(t * (len(p) - 1)), len(p) - 2)
+    f = t * (len(p) - 1) - i
+    return p[i] * (1 - f) + p[i + 1] * f, unit(p[i + 1] - p[i])
+
+
+def aside(way, angle, turn):
+    """A direction that leaves another one by an angle, on the side that `turn` says."""
+    u = unit(numpy.cross(way, (0, 0, 1) if abs(way[2]) < 0.95 else (1, 0, 0)))
+    v = numpy.cross(way, u)
+    return unit(way * math.cos(angle) + (u * math.cos(turn) + v * math.sin(turn)) * math.sin(angle))
+
+
+GOLDEN = math.radians(137.5)  # from one leaf to the next around a stem
+
+
+def grow(rnd, start, way, long, wild, up, n):
+    """A line that wanders like a twig: `wild` is how much, `up` how it bends to the light."""
+    line = [numpy.asarray(start, dtype=numpy.float64)]
+    for _ in range(n):
+        way = unit(way + wild * (rnd(3) * 2 - 1) + (0, 0, up))
+        line.append(line[-1] + way * long / n)
+    return line
+
+
+def grown(kind, d, name):
+    """The mesh of a shape that is different for each name, but always the same for one."""
+    rnd = numpy.random.default_rng(int(d.get("seed", 0))).random
+    parts = Parts()
+    {"planks": planks, "pillow": pillow, "plant": plant, "branch": branch, "tree": tree, "book": book, "room": room,
+     "spoon": spoon, "fork": fork, "knife": knife, "napkin": napkin, "towel": towel, "bush": bush, "rock": rock, "ice": ice}[kind](parts, d, rnd)
+    if kind in ("plant", "branch", "tree"):
+        size = d["h"] / max(v[:, 2].max() for v in parts.verts)
+        parts.verts = [v * size for v in parts.verts]
+    if kind == "plant":
+        LEAVES[name] = parts.leaves
+    return parts.mesh(name)
+
+
+def planks(parts, d, rnd):
+    """Boards side by side with their tops at height 0, and a bed under them, so that no light comes through the gaps."""
+    w, l, h = [*d["size"], 0.02][:3]
+    way = d.get("axis") or ("x" if w > l else "y")
+    across, long = (l, w) if way == "x" else (w, l)
+    gap, piece = d.get("gap", 0.002), d.get("long", 1.6 if long > 2.6 else 0)
+    many = max(round((across + gap) / (d.get("wide", 0.14) + gap)), 1)
+    woods = int(d.get("woods", 1))
+    wide, deep = (across - (many - 1) * gap) / many, min(0.6 * h, 0.012)
+    edge = min(0.0008, deep / 4, wide / 8)
+
+    def board(x0, x1, y0, y1, low, high, edge, piece):
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        inner = [(x0 + edge, y0 + edge), (x1 - edge, y0 + edge), (x1 - edge, y1 - edge), (x0 + edge, y1 - edge)]
+        levels = [(corners, low), (corners, high - edge), (inner, high)] if edge else [(corners, low), (corners, high)]
+        verts = [(x, y, z) if way == "y" else (y, -x, z) for ring, z in levels for x, y in ring]
+        faces = [(3, 2, 1, 0), tuple(range(len(verts) - 4, len(verts)))]
+        faces += [(i + j, i + (j + 1) % 4, i + 4 + (j + 1) % 4, i + 4 + j) for i in range(0, len(verts) - 4, 4) for j in range(4)]
+        parts.add(verts, faces, int(woods * float(rnd())) if woods > 1 else 0, piece)
+
+    for i in range(many):
+        x = -across / 2 + i * (wide + gap)
+        ends = [-long / 2]
+        if piece:
+            y = ends[0] + piece * (0.25 + 0.9 * float(rnd()))
+            while y < long / 2 - 0.2 * piece:
+                ends.append(y)
+                y += piece * (0.6 + 0.8 * float(rnd()))
+        ends.append(long / 2 + gap)
+        for a, b in zip(ends, ends[1:]):
+            # No floor is perfectly level: each board catches the light a little differently.
+            board(x, x + wide, a, b - gap, -deep, -0.0004 * float(rnd()), edge, 0.02 + 0.96 * float(rnd()))
+    if h > deep:
+        board(-across / 2, across / 2, -long / 2, long / 2, -h, -deep - 1e-4, 0, 0.5)
+
+
+def standing(p, flat):
+    """Points of a thing that lies, its thin way along Z, turned so that its thin way is another axis."""
+    return {0: p[:, [2, 0, 1]], 1: p[:, [0, 2, 1]] * (1, -1, 1), 2: p}[flat]
+
+
+class Sheet:
+    """Cloth as a grid of points. It keeps its size, and what is too much of it lies in folds. `more` says how much
+    longer it is at some places than the shape that it starts from."""
+
+    def __init__(self, flat, goal=None, more=None):
+        self.p, self.flat, self.goal, self.more = flat.copy(), flat, flat if goal is None else goal, more
+        self.measure()
+
+    def measure(self):
+        self.old, (n, m), self.pairs = self.p.copy(), self.p.shape[:2], []
+        for s in (0, 1):  # no point twice in one group
+            u, v = (n - s) // 2 * 2, (m - s) // 2 * 2
+            a, b, whole = slice(s, s + u, 2), slice(s + 1, s + 1 + u, 2), slice(None)
+            self.pairs += [("along", (a, whole), (b, whole)), ("across", (whole, slice(s, s + v, 2)), (whole, slice(s + 1, s + 1 + v, 2))),
+                           ("askew", (a, slice(0, -1)), (b, slice(1, None))), ("askew", (a, slice(1, None)), (b, slice(0, -1)))]
+        self.rest = []
+        for way, a, b in self.pairs:
+            p, q = self.flat[a], self.flat[b]
+            far = numpy.linalg.norm(q - p, axis=2)
+            self.rest.append((far * (1 + self.more((p + q) / 2, way)) if self.more else far).astype(numpy.float32)[..., None])
+
+    def finer(self):
+        def between(p):
+            q = numpy.empty((2 * p.shape[0] - 1, 2 * p.shape[1] - 1, 3), p.dtype)
+            q[::2, ::2], q[1::2, ::2] = p, (p[1:] + p[:-1]) / 2
+            q[:, 1::2] = (q[:, 2::2] + q[:, :-2:2]) / 2
+            return q
+
+        self.p, self.flat, self.goal = between(self.p), between(self.flat), between(self.goal)
+        self.measure()
+
+    def outward(self):
+        """The normal at each point, as long as the cloth there is wide."""
+        p, u, v, out = self.p, *(numpy.empty_like(self.p) for _ in range(3))
+        u[1:-1], u[0], u[-1] = p[2:] - p[:-2], 2 * (p[1] - p[0]), 2 * (p[-1] - p[-2])
+        v[:, 1:-1], v[:, 0], v[:, -1] = p[:, 2:] - p[:, :-2], 2 * (p[:, 1] - p[:, 0]), 2 * (p[:, -1] - p[:, -2])
+        for x, y, z in ((1, 2, 0), (2, 0, 1), (0, 1, 2)):
+            out[..., z] = u[..., x] * v[..., y] - u[..., y] * v[..., x]
+        return out
+
+
+def blown_up(sheets, seams, steps, push, thick=None, foam=0.0, held=0.0):
+    """Blows cloth up until it is taut, sewn together at its seams. Foam inside holds it near its goal."""
+    for _ in range(steps):
+        now = push
+        if thick:
+            high = max(s.p[..., 2].max() for s in sheets) - min(s.p[..., 2].min() for s in sheets)
+            now *= min(max(5 * (thick / high - 1) + 0.12, 0.05), 1)
+        for s in sheets:
+            out, p = s.outward(), s.p
+            bend = numpy.zeros_like(p)
+            bend[1:-1, 1:-1] = (p[2:, 1:-1] + p[:-2, 1:-1] + p[1:-1, 2:] + p[1:-1, :-2]) / 4 - p[1:-1, 1:-1]
+            move = 0.88 * (p - s.old) + out * (now / math.sqrt(float((out * out).sum(axis=2).mean()) + 1e-20)) + 0.12 * bend
+            s.old = p.copy()
+            p += move
+            if foam:
+                p += foam * (s.goal - p)
+        for _ in range(3):
+            for s in sheets:
+                for (way, a, b), rest in zip(s.pairs, s.rest):
+                    a, b = s.p[a], s.p[b]
+                    d = b - a
+                    d *= (0.17 if way == "askew" else 0.5) * (1 - rest / numpy.sqrt(numpy.einsum("ijk,ijk->ij", d, d) + 1e-12)[..., None])
+                    a += d
+                    b -= d
+            for (s, i), (t, j) in seams(sheets):
+                both = (s.p[i] + t.p[j]) / 2
+                s.p[i] = t.p[j] = both + held * (s.flat[i] - both)
+
+
+def border(sheet):
+    """The border of a sheet, once around, and the same points of one that lies mirrored under it."""
+    n, m = sheet.p.shape[:2]
+    i = numpy.array([*range(n - 1), *[n - 1] * (m - 1), *range(n - 1, 0, -1), *[0] * (m - 1)])
+    j = numpy.array([*[0] * (n - 1), *range(m - 1), *[m - 1] * (n - 1), *range(m - 1, 0, -1)])
+    return (i, j), (i, m - 1 - j)
+
+
+def cloth_piece(w, l, cell, r):
+    """Points of a flat piece with round corners."""
+    x, y = numpy.meshgrid(*(numpy.linspace(-a / 2, a / 2, 2 * max(round(a / cell / 2), 4) + 1) for a in (w, l)), indexing="ij")
+    p, q = numpy.maximum(abs(x) - w / 2 + r, 0) / r, numpy.maximum(abs(y) - l / 2 + r, 0) / r
+    both = (p > 0) & (q > 0)
+    far = numpy.where(both, numpy.sign(x) * (w / 2 - r + r * p * numpy.sqrt(1 - q * q / 2)), x)
+    return numpy.stack([far, numpy.where(both, numpy.sign(y) * (l / 2 - r + r * q * numpy.sqrt(1 - p * p / 2)), y), 0 * x], axis=2).astype(numpy.float32)
+
+
+def waves(x, y, rnd, short):
+    """Slow unevenness, between about -1 and 1."""
+    out = 0 * x
+    for _ in range(7):
+        a, f = math.tau * rnd(), math.tau / short * (0.5 + 1.1 * rnd())
+        out = out + (0.5 + 0.5 * rnd()) * numpy.sin((x * math.cos(a) + y * math.sin(a)) * f + math.tau * rnd())
+    return out / 3
+
+
+def cord(line, r, turn=6):
+    """A thin cord along a closed line."""
+    ahead = numpy.roll(line, -1, axis=0) - numpy.roll(line, 1, axis=0)
+    ahead /= numpy.linalg.norm(ahead, axis=1)[:, None] + 1e-12
+    side = numpy.cross(ahead, (0, 0, 1))
+    side /= numpy.linalg.norm(side, axis=1)[:, None] + 1e-12
+    a, n = numpy.arange(turn) * math.tau / turn, len(line)
+    ring = line[:, None] + r * (numpy.cos(a)[:, None] * side[:, None] + numpy.sin(a)[:, None] * numpy.cross(side, ahead)[:, None])
+    return ring.reshape(-1, 3), [(i * turn + j, (i + 1) % n * turn + j, (i + 1) % n * turn + (j + 1) % turn, i * turn + (j + 1) % turn) for i in range(n) for j in range(turn)]
+
+
+def sewn(sheets, rims):
+    """Sheets that share their seams as points and faces; `rims` says which points of one are which of another."""
+    start = numpy.cumsum([0] + [s.p[..., 0].size for s in sheets])
+    same = numpy.arange(start[-1])
+    number = {id(s): start[k] + numpy.arange(s.p[..., 0].size).reshape(s.p.shape[:2]) for k, s in enumerate(sheets)}
+    for (s, i), (t, j) in rims:
+        a, b = number[id(s)][i], number[id(t)][j]
+        low = numpy.minimum(same[a], same[b])
+        same[a], same[b] = low, low
+    same = same[same]
+    faces = numpy.concatenate([numpy.stack([n[:-1, :-1], n[1:, :-1], n[1:, 1:], n[:-1, 1:]], axis=2).reshape(-1, 4) for n in (number[id(s)] for s in sheets)])
+    kept, index = numpy.unique(same, return_inverse=True)
+    return numpy.concatenate([s.p.reshape(-1, 3) for s in sheets])[kept].astype(numpy.float64), index.reshape(-1)[faces].tolist()
+
+
+def pillow(parts, d, rnd):
+    """Two pieces of cloth sewn together and filled, with a cord around the seam."""
+    size = [*(d.get("size") or [0.45])]
+    size += [size[0]] * (2 - len(size)) + [0.32 * min(size)] * (3 - max(len(size), 2))
+    flat = min(range(3), key=lambda i: size[i])  # the thin way; it stands or lies by its sizes
+    thick = size.pop(flat)
+    # The folds of cloth have their own size, so it is made as large as a real pillow.
+    real = 0.48 / max(size)
+    w, l = size[0] * real, size[1] * real
+    p = cloth_piece(w, l, 0.024, 0.02)
+    top, low = Sheet(p), Sheet(p[:, ::-1])
+    edge = numpy.minimum(numpy.minimum(w / 2 - abs(p[..., 0]), l / 2 - abs(p[..., 1])) / 0.06, 1)
+    for s, way in ((top, 1), (low, -1)):
+        z = way * edge * 0.01 * (1 + waves(p[..., 0], p[..., 1], rnd, 0.45))
+        s.p[..., 2] += z if way > 0 else z[:, ::-1]
+        s.measure()
+
+    def seams(sheets):
+        i, j = border(top)
+        return [((top, i), (low, j))]
+
+    full = min(max(thick * real, 0.1), 0.24)
+    for steps, push in ((60, 0.0008), (40, 0.0004), (20, 0.0002))[:3 if FINE else 2]:
+        if steps < 60:
+            top.finer()
+            low.finer()
+            for s in (top, low):
+                s.p += (rnd(s.p.shape) - 0.5) * 0.0008
+        blown_up((top, low), seams, steps, push, full)
+    points, faces = sewn((top, low), seams(0))
+    rim = top.p[border(top)[0]].astype(numpy.float64)
+    b = box(points)
+    fit = numpy.array([*size, thick]) / (b[1] - b[0])
+    parts.add(standing((points - b.mean(axis=0)) * fit, flat), faces)
+    ring, around_it = cord((rim - b.mean(axis=0)) * fit, 0.0032 * min(1 / real, 1.6) ** 0.5)
+    parts.add(standing(ring, flat), around_it)
+
+
+def cushion(size, r, high, rnd):
+    """The cover of a seat: a piece above, one below and a band between, over foam. Its cloth puckers at the seams."""
+    flat = min(range(3), key=lambda i: size[i])
+    (w, l), h = [a for i, a in enumerate(size) if i != flat], size[flat]
+    if flat == 1:
+        l, w = w, l  # as `standing` turns it
+        w, l = l, w
+    r = min(max(r, 0.12 * h, 0.004), 0.3 * min(w, l))
+    real = min(max(0.7 / max(w, l), 0.5), 1e3) if max(w, l) < 0.3 else 1
+    w, l, h, r, high = (a * real for a in (w, l, h, r, high))
+    r = min(r, 0.045)  # its edges are sewn: rounder ones look like foam
+    cell = max(min(max(w, l) / 24, 0.034), math.sqrt(w * l / 1300))
+    p, start = cloth_piece(w, l, cell, r), 100 * rnd(3)
+
+    def gathered(mid, way):
+        """More cloth than seam near the edges, in some places more than in others."""
+        more = numpy.zeros(mid.shape[:2])
+        for run, other, half, on in ((0, 1, l / 2, way != "across"), (1, 0, w / 2, way != "along")):
+            for side in (-1, 1) if on else ():
+                s = 13 * mid[..., run] + start[run] + 1.7 * side
+                uneven = (0.55 + 0.9 * numpy.sin(s) * numpy.sin(0.43 * s + 1)).clip(0)
+                more += uneven * numpy.exp(-(abs(side * half - mid[..., other]) / 0.07) ** 1.5) * (0.5 if way == "askew" else 1)
+        return 0.008 + 0.1 * more
+
+    def banded(mid, way):
+        a = 9 * numpy.arctan2(mid[..., 1], mid[..., 0])
+        return 0.008 + (0.03 * (0.6 + 0.8 * numpy.sin(a + start[2]) * numpy.sin(0.37 * a + 2)).clip(0) if way != "along" else 0)
+
+    belly = ((1 - abs(2 * p[..., 0] / w) ** 2.6).clip(0) * (1 - abs(2 * p[..., 1] / l) ** 2.6).clip(0)) ** 0.7
+    belly *= 1 + 0.35 * waves(p[..., 0], p[..., 1], rnd, 0.7)
+    belly *= 0.4 * high / belly.max()  # the rest is the air's, see below
+    up, zero = numpy.array([0, 0, 1], numpy.float32), 0 * p[..., 0]
+    top = Sheet(p + up * (h / 2), (p + numpy.stack([zero, zero, h / 2 + belly], axis=2)).astype(numpy.float32), gathered)
+    low = Sheet((p - up * (h / 2))[:, ::-1], (p - numpy.stack([zero, zero, h / 2 + 0.4 * belly], axis=2)).astype(numpy.float32)[:, ::-1], gathered)
+    i = border(top)[0]
+    rows = 2 * max(round(h / cell / 2), 1) + 1
+    side = numpy.repeat(numpy.append(p[i], p[i][:1], axis=0)[None], rows, axis=0)
+    side[..., 2] = numpy.linspace(h / 2, -h / 2, rows)[:, None]
+    band = Sheet(side)
+    out = band.outward()
+    band.goal = (side + out / numpy.linalg.norm(out, axis=2)[..., None] * (0.3 * high * (1 - (2 * side[..., 2:] / h) ** 2))).astype(numpy.float32)
+    band.more = banded
+    band.measure()
+    sheets = (top, low, band)
+
+    def seams(_):
+        (i, j), n = (border(top)[0], border(low)[1]), band.p.shape[1]
+        every, last = numpy.arange(band.p.shape[0]), slice(None)
+        return [((band, (last, 0)), (band, (last, n - 1))), ((top, i), (band, (0, numpy.arange(n - 1)))), ((low, j), (band, (len(every) - 1, numpy.arange(n - 1)))),
+                ((band, (last, 0)), (band, (last, n - 1)))]
+
+    for steps in (60, 40, 20)[:3 if FINE else 2]:
+        if steps < 60:
+            for s in sheets:
+                s.finer()
+                s.p += (rnd(s.p.shape) - 0.5) * 0.0006
+        blown_up(sheets, seams, steps, 0.02 * 0.6 * high, None, 0.02, 0.12)
+    points, faces = sewn(sheets, seams(0))
+    cords = [cord(s.p[i].astype(numpy.float64), 0.0042) for s, i in ((top, border(top)[0]), (low, border(low)[1]))]
+    for ring, round_it in cords:
+        faces += [tuple(len(points) + i for i in f) for f in round_it]
+        points = numpy.concatenate([points, ring])
+    b = box(points)
+    points[:, :2] = (points[:, :2] - b[:, :2].mean(axis=0)) * (w, l) / (b[1] - b[0])[:2]
+    points[:, 2] *= numpy.where(points[:, 2] > 0, (h / 2 + high) / b[1][2], (h / 2 + 0.4 * high) / -b[0][2])
+    return standing(points / real, flat), faces
+
+
+def passing(x, y, at):
+    """Smooth curves through points that nowhere go beyond them; `y` has a column for each."""
+    x, y = numpy.array(x, dtype=numpy.float64), numpy.array(y, dtype=numpy.float64)
+    h = numpy.diff(x)
+    s, lean = numpy.diff(y, axis=0) / h[:, None], numpy.zeros_like(y)
+    both = s[:-1] * s[1:]
+    lean[1:-1] = numpy.where(both > 0, 2 * both / numpy.where(both > 0, s[:-1] + s[1:], 1), 0)
+    lean[0], lean[-1] = s[0], s[-1]
+    i = numpy.clip(numpy.searchsorted(x, at, "right") - 1, 0, len(h) - 1)
+    t, h = ((at - x[i]) / h[i])[:, None], h[i][:, None]
+    return (y[i] * (1 + 2 * t) * (1 - t) ** 2 + lean[i] * h * t * (1 - t) ** 2
+            + y[i + 1] * t * t * (3 - 2 * t) + lean[i + 1] * h * t * t * (t - 1))
+
+
+def ringed(rings):
+    """A closed body from rings of points that turn left around the way they go, with a point at each end."""
+    n, k = len(rings), len(rings[0])
+    verts = numpy.concatenate([rings[0].mean(axis=0)[None], rings.reshape(-1, 3), rings[-1].mean(axis=0)[None]])
+    faces = [(1 + i * k + (j + 1) % k, 1 + (i + 1) * k + (j + 1) % k, 1 + (i + 1) * k + j, 1 + i * k + j) for i in range(n - 1) for j in range(k)]
+    faces += [(1 + (j + 1) % k, 1 + j, 0) for j in range(k)]
+    last = 1 + (n - 1) * k
+    faces += [(last + j, last + (j + 1) % k, len(verts) - 1) for j in range(k)]
+    return verts, faces
+
+
+def lying_along(t, end=0.07):
+    """Places along a thing from 0 to 1, closer together at its ends, and how far it is closed there."""
+    u = (1 - numpy.cos(math.pi * numpy.linspace(0, 1, t + 2)[1:-1])) / 2
+    return u, numpy.sqrt(1 - numpy.clip((abs(2 * u - 1) - 1 + end) / end, 0, 1) ** 2)
+
+
+# Cutlery by its sections, in millimeters: where on its length, half the width, half the thickness, how high it lies.
+HANDLE = [(0, 4.8, 1, 1.4), (0.1, 5.2, 1, 2.2), (0.26, 4, 1.1, 6), (0.46, 2.6, 1.35, 9.8), (0.6, 2.2, 1.35, 9.8)]
+SPOON = [*((*s, 0) for s in HANDLE), (0.665, 3, 1.1, 7.2, 0.3), (0.73, 8, 0.6, 3.4, 2.6), (0.8, 13, 0.5, 1, 5.2), (0.86, 14.2, 0.5, 0.5, 6.4),
+         (0.9, 13.5, 0.5, 0.8, 6), (0.93, 12.1, 0.5, 1.4, 5.2), (0.95, 10.7, 0.5, 1.9, 4.6), (0.97, 8.7, 0.5, 2.6, 4), (0.985, 7.6, 0.5, 3.2, 3.8),
+         (1, 7.2, 0.5, 4, 3.6)]
+FORK = [*HANDLE, (0.665, 3.2, 1, 6.4), (0.72, 7, 0.6, 2.6), (0.76, 9, 0.55, 1.2), (0.82, 9.4, 0.5, 0.6)]
+TINES = [(0.79, 1.5, 0.5, 0.7), (0.86, 1.45, 0.5, 0.9), (0.93, 1.2, 0.5, 2.9), (0.985, 0.85, 0.45, 6.3), (1, 0.4, 0.3, 7.4)]
+KNIFE = [(0, 6, 2.1, 3.2), (0.05, 6.8, 2.5, 2.4), (0.16, 6.4, 2.6, 2.8), (0.34, 4.4, 2.5, 4.8), (0.44, 3.4, 2.2, 5.8), (0.485, 3.4, 1.8, 5.8),
+         (0.515, 6.6, 1.1, 2.6), (0.56, 7.8, 0.65, 1.4), (0.7, 8.4, 0.5, 0.8), (0.85, 8.4, 0.45, 0.8), (0.94, 7.6, 0.42, 1.6), (1, 6.6, 0.4, 2.6)]
+
+
+def turns():
+    return numpy.arange(32 if FINE else 16) * math.tau / (32 if FINE else 16)
+
+
+def spoon(parts, d, rnd):
+    """Lies along X with its bowl at +X, upon height 0."""
+    long = (d.get("size") or [0.14])[0]
+    u, shut = lying_along(140 if FINE else 50)
+    half, thick, high, hollow = passing([s[0] for s in SPOON], [s[1:] for s in SPOON], u).T * (long / 0.135) ** 0.85 / 1000
+    a = turns()
+    y = (half * shut)[:, None] * numpy.cos(a)
+    z = high[:, None] + (hollow * shut**2)[:, None] * numpy.cos(a) ** 2 + (thick * shut)[:, None] * numpy.sin(a)
+    rings = numpy.stack([numpy.broadcast_to(((u - 0.5) * long)[:, None], y.shape), y, z], axis=2)
+    rings[..., 2] -= rings[..., 2].min()
+    parts.add(*ringed(rings))
+
+
+def fork(parts, d, rnd):
+    """Lies along X with its tines at +X."""
+    long = (d.get("size") or [0.19])[0]
+    size, a = (long / 0.135) ** 0.8 / 1000, turns()
+
+    def piece(table, n, aside=0.0, end=0.07, half_way=1.0):
+        u, shut = lying_along(n, end)
+        x = table[0][0] + (table[-1][0] - table[0][0]) * u
+        half, thick, high = passing([s[0] for s in table], [s[1:] for s in table], x).T * size
+        y = aside * size + (half * shut)[:, None] * numpy.cos(a)
+        z = high[:, None] + (thick * shut)[:, None] * numpy.sin(a) + 0.03 * (y / size / 9) ** 2 * size * 9
+        return numpy.stack([numpy.broadcast_to(((x - 0.5) * long)[:, None], y.shape), y, z], axis=2)
+
+    bodies = [piece(FORK, 110 if FINE else 44)] + [piece(TINES, 40 if FINE else 16, y, 0.2) for y in (-7.9, -2.63, 2.63, 7.9)]
+    low = min(b[..., 2].min() for b in bodies)
+    for b in bodies:
+        parts.add(*ringed(b - (0, 0, low)))
+
+
+def knife(parts, d, rnd):
+    """Lies along X on its side, the point at +X and the edge at -Y: a round handle, and a flat blade ground to an edge."""
+    long = (d.get("size") or [0.22])[0]
+    size = (long / 0.165) ** 0.6 / 1000
+    u, shut = lying_along(160 if FINE else 56, 0.09)
+    half, thick, aside = passing([s[0] for s in KNIFE], [s[1:] for s in KNIFE], u).T * size
+    a = turns()
+    c, s = numpy.cos(a), numpy.sin(a)
+    blade = numpy.clip((u - 0.45) / 0.08, 0, 1)[:, None]
+    blade = blade * blade * (3 - 2 * blade)
+    flat = numpy.clip(s * numpy.interp(c, [-0.1, 0.1], [1.3, 6]), -1, 1)
+    y = (half * shut)[:, None] * ((1 - blade) * abs(c) ** 0.75 * numpy.sign(c) + blade * c) + aside[:, None]
+    z = (thick * shut)[:, None] * ((1 - blade) * s + blade * flat)
+    rings = numpy.stack([numpy.broadcast_to(((u - 0.5) * long)[:, None], y.shape), y, z], axis=2)
+    rings[..., 2] -= rings[..., 2].min()
+    parts.add(*ringed(rings))
+
+
+def towel(parts, d, rnd):
+    """Thick soft cloth, folded."""
+    w, l, h = [*(d.get("size") or [0.28]), None, None][:3]
+    l = l or 1.4 * w
+    napkin(parts, {"size": [w, l, h or 0.16 * min(w, l)]}, rnd)
+
+
+def napkin(parts, d, rnd):
+    """Cloth folded twice: one turn lies in another, with the fold at -X and the hems at the other sides. If it is high,
+    it is thick."""
+    w, l, h = [*(d.get("size") or [0.11]), None, None][:3]
+    l = l or 1.5 * w
+    h = max(h or 0.05 * min(w, l) ** 0.5 / 2.2, 0.0045)
+    thin = max(0.0009, min(h - 0.01, 0.35 * min(w, l)) / 4.35)
+    full = 4 * thin > 0.7 * h
+    many, rows = (190, 150) if FINE else (60, 40)
+    start = 10 * rnd(2)
+    # Closer together where a thick cloth gets round at its edge.
+    round_ = 0 if thin < 0.002 else thin / 2 * (1 - numpy.cos(numpy.arange(6) / 6 * math.pi / 2))
+
+    def spread(a, b, n):
+        if thin < 0.002:
+            return numpy.linspace(a, b, n)
+        return numpy.concatenate([a + round_, numpy.linspace(a + thin / 2, b - thin / 2, n), b - round_[::-1]])
+
+    def sheet(r, short):
+        """A cloth that goes from the right to the fold and back above itself."""
+        flat = w - r - short
+        t = spread(0, 2 * flat + math.pi * r, many)
+        turn_ = numpy.clip((t - flat) / r, 0, math.pi)
+        x = -w / 2 + r - r * numpy.sin(turn_) + numpy.maximum(flat - t, 0) + numpy.maximum(t - flat - math.pi * r, 0)
+        z = -r * numpy.cos(turn_)
+        # Away from the fold the layers lie closer together.
+        z *= 1 if full else 0.42 + 0.58 * numpy.exp(-((x + w / 2) / (0.3 * w)) ** 2)
+        y = spread(-l / 2 + short / 2, l / 2 - short / 2, rows)
+        x, y = numpy.meshgrid(x, y, indexing="ij")
+        z, t = numpy.broadcast_to(z[:, None], x.shape).copy(), numpy.broadcast_to(t[:, None], x.shape)
+        edge = numpy.minimum(numpy.minimum(l / 2 - short / 2 - abs(y), t), t.max() - t)
+        return x, y, z, edge
+
+    bodies, loose = [], min(h, 0.014)
+    for r, short in ((h / 2 - 0.5 * thin, 0), (h / 2 - 1.54 * thin, 0.0035)) if full else ((h / 2 - thin, 0), (h / 2 - 2.9 * thin, 0.0035)):
+        x, y, z, edge = sheet(max(r, thin), short)
+        up = (z + h / 2) / h
+        slow = waves(x + start[0], y + start[1], numpy.random.default_rng(int(1e6 * start[0])).random, 0.55 * w + 0.03)
+        quick = waves(x, y + start[0], numpy.random.default_rng(int(1e6 * start[1])).random, 0.035)
+        z = z + up * (0.22 * loose * (1 + slow) + 0.05 * loose * quick)
+        x = x + 0.006 * w * waves(y, 3 * z, numpy.random.default_rng(int(1e6 * start[0]) + 1).random, 0.4 * l)
+        y = y + 0.006 * l * waves(x, 3 * z, numpy.random.default_rng(int(1e6 * start[0]) + 2).random, 0.5 * w)
+        p = numpy.stack([x, y, z], axis=2)
+        out = numpy.cross(numpy.gradient(p, axis=1), numpy.gradient(p, axis=0))
+        out /= numpy.linalg.norm(out, axis=2)[..., None] + 1e-12
+        if thin < 0.002:
+            hem = thin / 2 * (1 + 0.8 * numpy.clip((0.0075 - edge) / 0.0008, 0, 1))[..., None]
+        else:
+            hem = thin / 2 * numpy.sqrt(numpy.maximum(1 - numpy.clip(1 - edge / (thin / 2), 0, 1) ** 2, 0.01))[..., None]
+        bodies.append((p + out * hem, p - out * hem, edge.ravel()))
+    ends = numpy.concatenate([p.reshape(-1, 3) for b in bodies for p in b[:2]])
+    low, high = ends.min(axis=0), ends.max(axis=0)
+    fit, foot = numpy.array([w, l, h]) / (high - low), [*(low + high)[:2] / 2, low[2]]
+    n, m = bodies[0][0].shape[:2]
+    i, j = numpy.meshgrid(numpy.arange(n - 1), numpy.arange(m - 1), indexing="ij")
+    a = (i * m + j).ravel()
+    one = numpy.stack([a, a + 1, a + m + 1, a + m], axis=1)
+    rim = [(q, 0) for q in range(n - 1)] + [(n - 1, q) for q in range(m - 1)] + [(q, m - 1) for q in range(n - 1, 0, -1)] + [(0, q) for q in range(m - 1, 0, -1)]
+    rim = numpy.array([q * m + e for q, e in rim])
+    on = numpy.roll(rim, -1)
+    faces = numpy.concatenate([one, one[:, ::-1] + n * m, numpy.stack([rim, on, on + n * m, rim + n * m], axis=1)]).tolist()
+    for p, q, edge in bodies:
+        parts.add((numpy.concatenate([p, q]).reshape(-1, 3) - foot) * fit, faces, 0, float(rnd()), None, numpy.tile(edge, 2))
+
+
+def wrapped(me, r):
+    """Bends a part around an upright axis that is `r` behind its middle, as a label goes around a jar."""
+    co = coords(me)
+    b = box(co)
+    x, y = (b[0] + b[1])[:2] / 2
+    if (b[1] - b[0])[0] > math.tau * abs(r) * 1.001:
+        raise Fail("it is %s wide, more than the %s around a radius of %s" % (short((b[1] - b[0])[0]), short(math.tau * abs(r)), short(abs(r))))
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    step = abs(r) * math.radians(3 if FINE else 6)
+    for k in range(int((b[0][0] - x) / step), int((b[1][0] - x) / step) + 1):
+        bmesh.ops.bisect_plane(bm, geom=[*bm.verts, *bm.edges, *bm.faces], dist=1e-4 * step, plane_co=(x + k * step, 0, 0), plane_no=(1, 0, 0))
+    bm.to_mesh(me)
+    bm.free()
+    co = coords(me)
+    a, far = (co[:, 0] - x) / r, r - (co[:, 1] - y)
+    co[:, 0], co[:, 1] = x + far * numpy.sin(a), y + r - far * numpy.cos(a)
+    put_coords(me, co)
+    return me
+
+
+def blade(long, wide):
+    """A leaf as points, faces and where each point is on it."""
+    verts, faces = leaf(long, wide)
+    rows = (len(verts) - 2) // 7
+    place = [(0, 0, 0)] + [(i / (rows + 1), j / 3 - 1, 1) for i in range(1, rows + 1) for j in range(7)] + [(1, 0, 0)]
+    return numpy.array(verts), faces, numpy.array(place, dtype=numpy.float64)
+
+
+def set_leaves(parts, shape, at, way, roll, size, piece, slot=0):
+    """Puts leaves at points, each growing in its direction, with its upper side up but for its roll."""
+    verts, faces, place = shape
+    at, way, roll, size = numpy.array(at), numpy.array(way), numpy.array(roll)[:, None], numpy.array(size)[:, None, None]
+    side = numpy.stack([-way[:, 1], way[:, 0], way[:, 2] * 0], axis=1)
+    side += (numpy.linalg.norm(side, axis=1) < 0.1)[:, None] * (0, 1, 0)
+    side /= numpy.linalg.norm(side, axis=1)[:, None]
+    up = numpy.cross(way, side)
+    side, up = side * numpy.cos(roll) + up * numpy.sin(roll), up * numpy.cos(roll) - side * numpy.sin(roll)
+    co = at[:, None] + size * (verts[:, :1] * way[:, None] + verts[:, 1:2] * side[:, None] + verts[:, 2:] * up[:, None])
+    many, n = len(at), len(verts)
+    if len({len(f) for f in faces}) == 1:
+        faces = (numpy.array(faces) + n * numpy.arange(many)[:, None, None]).reshape(-1, len(faces[0]))
+    else:
+        faces = [tuple(i + k * n for i in f) for k in range(many) for f in faces]
+    parts.add(co.reshape(-1, 3), faces, slot, numpy.repeat(piece, n), numpy.tile(place, (many, 1)))
+    parts.leaves += many
+
+
+def plant(parts, d, rnd):
+    """A plant for a pot: stems that lean apart, with leaves all around them, large and hanging below, small and
+    upright at the tips. Or one that people know by its name."""
+    if "sort" in d:
+        return {"fig": fig, "monstera": monstera, "palm": palm, "snake": snake, "olive": olive}[d["sort"]](parts, d, rnd)
+    high, many, stems = d["h"], int(d.get("leaves", 42)), int(d.get("stems", 3))
+    long, wide = [*(d.get("size") or [0.2 * high]), 0][:2]
+    first, leaves = float(rnd()) * math.tau, []
+    for s in range(stems):
+        a = first + s * math.tau / stems + 0.5 * float(rnd())
+        out = numpy.array((math.cos(a), math.sin(a), 0))
+        tall = (high - 0.55 * long) * (1 - 0.3 * s / max(stems, 2) - 0.08 * float(rnd()))
+        line = grow(rnd, out * 0.012 * stems * high ** 0.5, unit(out * 0.2 + (0, 0, 1)), tall, 0.07, 0.03, 12)
+        r = 0.0075 * high ** 0.7
+        parts.add(*skin(line, numpy.linspace(r, 0.4 * r, 13), 7), 1, float(rnd()))
+        turn, mine = float(rnd()) * math.tau, many // stems + (s < many % stems)
+        for i in range(mine):
+            t = i / max(mine - 1, 1)
+            at, way = along(line, 0.2 + 0.8 * t**0.9)
+            turn += GOLDEN + 0.4 * (float(rnd()) - 0.5)
+            lift = math.radians(-8 + 62 * t**1.4 + 22 * (float(rnd()) - 0.5))
+            to = unit(numpy.array((math.cos(turn) * math.cos(lift), math.sin(turn) * math.cos(lift), math.sin(lift))))
+            size = (0.78 + 0.4 * math.sin(math.pi * min(0.15 + 0.8 * t, 1))) * (0.85 + 0.3 * float(rnd())) * (1 - 0.35 * t**4)
+            stalk = 0.16 * long * size * (1.2 - 0.6 * t)
+            foot = at + unit(to + (0, 0, 0.5)) * stalk
+            parts.add(*skin([at, (at + foot) / 2 + (0, 0, 0.04 * stalk), foot], [0.3 * r, 0.25 * r, 0.2 * r], 5), 1, float(rnd()))
+            leaves.append((foot, to, 0.7 * (float(rnd()) - 0.5), size, 0.02 + 0.96 * float(rnd())))
+    if leaves:
+        set_leaves(parts, blade(long, wide or 0.58 * long), *zip(*leaves))
+
+
+def broad(long, half, bend, cup, wave, phase, rows=22, across=9):
+    """A large leaf along +X. `half` is how wide each side is, from the stem to the tip; `bend` the angles at which it
+    starts and ends; `cup` how much its sides stand up, `wave` how much its edges go up and down."""
+    t, a = numpy.linspace(0, 1, rows + 1), numpy.linspace(-1, 1, across)
+    w = numpy.interp(t, *zip(*half))
+    w[1:-1] = (w[:-2] + 2 * w[1:-1] + w[2:]) / 4
+    way = numpy.radians(numpy.interp(t, (0, 1), bend))
+    x, z = (numpy.concatenate([[0], ((f(way)[1:] + f(way)[:-1]) / 2).cumsum()]) * long / rows for f in (numpy.cos, numpy.sin))
+    up = cup * w[:, None] * abs(a) ** 1.6 + wave * long * abs(a) ** 2.5 * numpy.sin(math.tau * (2.3 * t[:, None] + phase + 0.37 * numpy.sign(a)))
+    up *= numpy.minimum(1, 4 * t * (1 - t) + 0.1)[:, None]
+    verts = numpy.stack([x[:, None] - numpy.sin(way)[:, None] * up, a * w[:, None], z[:, None] + numpy.cos(way)[:, None] * up], axis=2)
+    faces = [(i * across + j, (i + 1) * across + j, (i + 1) * across + j + 1, i * across + j + 1) for i in range(rows) for j in range(across - 1)]
+    place = numpy.stack([*numpy.meshgrid(t, a, indexing="ij"), numpy.ones((rows + 1, across))], axis=2)
+    return verts.reshape(-1, 3), faces, place.reshape(-1, 3)
+
+
+def fig(parts, d, rnd):
+    """A fiddle-leaf fig: thin trunks, bare below, with large wavy leaves that stand up around them."""
+    high, stems = d["h"], int(d.get("stems", 2))
+    many, long = int(d.get("leaves", 17 * stems)), (d.get("size") or [0.21 * high**0.75])[0]
+    wide = d["size"][1] if len(d.get("size") or ()) > 1 else 0.62 * long
+    fiddle = ((0, 0.04), (0.03, 0.3), (0.1, 0.47), (0.22, 0.52), (0.36, 0.5), (0.5, 0.64), (0.64, 0.88), (0.78, 1), (0.89, 0.9), (0.96, 0.6), (1, 0.12))
+    half = [(t, w * wide / 2) for t, w in fiddle]
+    shapes = [broad(long, half, (14, -28 - 22 * k), 0.3, 0.03, 0.31 * k) for k in range(3)]
+    leaves, first = [[] for _ in shapes], float(rnd()) * math.tau
+    for s in range(stems):
+        a = first + s * math.tau / stems + 0.5 * float(rnd())
+        out = numpy.array((math.cos(a), math.sin(a), 0))
+        tall = (high - 0.8 * long) * (1 - 0.36 * s / stems)
+        line = grow(rnd, out * 0.016 * stems * high**0.5, unit(out * 0.09 + (0, 0, 1)), tall, 0.045, 0.02, 12)
+        r = 0.0095 * high**0.7
+        parts.add(*skin(line, numpy.linspace(r, 0.45 * r, 13), 9), 1, float(rnd()))
+        turn, mine = float(rnd()) * math.tau, many // stems + (s < many % stems)
+        for i in range(mine):
+            t = i / max(mine - 1, 1)
+            at, _ = along(line, 0.3 + 0.7 * t)
+            turn += GOLDEN + 0.5 * (float(rnd()) - 0.5)
+            lift = math.radians(4 + 72 * t**1.8 + 24 * (float(rnd()) - 0.5))
+            to = unit(numpy.array((math.cos(turn) * math.cos(lift), math.sin(turn) * math.cos(lift), math.sin(lift))))
+            size = (0.7 + 0.42 * math.sin(math.pi * min(0.22 + 0.7 * t, 1))) * (0.85 + 0.3 * float(rnd())) * (1 - 0.3 * t**5)
+            foot = at + unit(to + (0, 0, 0.3)) * 0.11 * long * size
+            parts.add(*skin([at, (at + foot) / 2, foot], [0.4 * r, 0.32 * r, 0.26 * r], 5), 0, float(rnd()))
+            leaves[int(3 * float(rnd()))].append((foot, to, 0.9 * (float(rnd()) - 0.5), size, 0.02 + 0.96 * float(rnd())))
+    for shape, these in zip(shapes, leaves):
+        if these:
+            set_leaves(parts, shape, *zip(*these))
+
+
+def split_leaf(long, phase, droop):
+    """The leaf of a monstera: a heart with deep cuts between its side veins."""
+    heart = numpy.array([(0.02, 0.0), (-0.1, 0.16), (-0.17, 0.36), (-0.16, 0.6), (-0.06, 0.82), (0.1, 0.96), (0.3, 1.0), (0.5, 0.92),
+                         (0.68, 0.74), (0.83, 0.5), (0.93, 0.25), (1.0, 0.0)])
+    verts, faces, place, fingers, fine, out = [], [], [], 7, 9, (0, 0.14, 0.28, 0.4, 0.52, 0.64, 0.75, 0.83, 0.9, 0.95, 0.985, 1)
+    for side in (-1, 1):
+        for k in range(fingers):
+            first = len(verts)
+            for s in out:
+                # Whole up to a point, then a gap that gets wider, and a round end.
+                narrow = (1 - 0.2 * min(max((s - 0.34) / 0.16, 0), 1)) * max(1 - max((s - 0.75) / 0.25, 0) ** 3, 0.1) ** 0.5
+                for j in range(fine):
+                    u = (k + 0.5 + (j / (fine - 1) - 0.5) * narrow) / fingers
+                    edge = [numpy.interp(u * 11, range(12), heart[:, i]) for i in (0, 1)]
+                    x = 0.82 * u**1.15 * (1 - s) + edge[0] * s
+                    y = 0.47 * edge[1] * s
+                    z = -droop * (0.5 * max(x, 0) ** 2 + 0.9 * y**2) - 0.06 * min(x, 0) + 0.05 * y
+                    z += 0.014 * s * s * math.sin(math.tau * (1.7 * u + phase + 0.4 * side)) - 0.012 * s * abs(2 * j / (fine - 1) - 1) ** 2
+                    verts.append((x * long, side * y * long, z * long))
+                    place.append((0.084 * (u * fingers + 0.5) + 0.2 * s, side * s, 1))
+            faces += [(first + i * fine + j, first + (i + 1) * fine + j, first + (i + 1) * fine + j + 1, first + i * fine + j + 1)[:: -side]
+                      for i in range(len(out) - 1) for j in range(fine - 1)]
+    return numpy.array(verts), faces, numpy.array(place, dtype=numpy.float64)
+
+
+def monstera(parts, d, rnd):
+    """Large cut leaves, each on a long stalk of its own; the outer ones hang, the inner ones stand."""
+    high, many = d["h"], int(d.get("leaves", 12))
+    long = (d.get("size") or [0.4 * high**0.8])[0]
+    shapes = [split_leaf(long, 0.3 * k, 0.5 + 0.35 * k) for k in range(3)]
+    leaves, turn = [[] for _ in shapes], float(rnd()) * math.tau
+    for i in range(many):
+        t = i / max(many - 1, 1)
+        turn += GOLDEN + 0.5 * (float(rnd()) - 0.5)
+        out = numpy.array((math.cos(turn), math.sin(turn), 0))
+        lean, reach = math.radians(58 - 44 * t + 14 * (float(rnd()) - 0.5)), high * (0.5 + 0.4 * t) * (0.9 + 0.2 * float(rnd()))
+        foot = out * 0.035 * high * (1 - 0.6 * t)
+        end = foot + out * math.sin(lean) * reach + (0, 0, math.cos(lean) * reach)
+        knee = foot + out * 0.25 * math.sin(lean) * reach + (0, 0, 0.7 * reach)
+        s = numpy.linspace(0, 1, 10)[:, None]
+        line = foot * (1 - s) ** 2 + knee * 2 * s * (1 - s) + end * s**2
+        parts.add(*skin(line, numpy.linspace(0.0085, 0.0045, 10) * high**0.7, 7), 0, float(rnd()))
+        lift = math.radians(-42 + 46 * t + 18 * (float(rnd()) - 0.5))
+        face = turn + 0.7 * (float(rnd()) - 0.5)
+        to = numpy.array((math.cos(face) * math.cos(lift), math.sin(face) * math.cos(lift), math.sin(lift)))
+        size = (0.72 + 0.4 * math.sin(math.pi * min(0.15 + t, 1))) * (0.85 + 0.25 * float(rnd()))
+        leaves[int(3 * float(rnd()))].append((end, to, 0.6 * (float(rnd()) - 0.5), size, 0.02 + 0.96 * float(rnd())))
+    for shape, these in zip(shapes, leaves):
+        if these:
+            set_leaves(parts, shape, *zip(*these))
+
+
+def palm(parts, d, rnd):
+    """A palm for a pot: fronds that rise close together and bend over, with narrow leaves on both sides."""
+    high, many = d["h"], int(d.get("leaves", 14))
+    long = (d.get("size") or [0.27 * high])[0]
+    blade = broad(long, [(t, w * 0.042 * long) for t, w in ((0, 0.25), (0.12, 0.8), (0.35, 1), (0.7, 0.7), (1, 0.02))], (6, -46), 0.5, 0, 0, 8, 3)
+    leaves, turn = [], float(rnd()) * math.tau
+    for i in range(many):
+        t = i / max(many - 1, 1)
+        turn += GOLDEN + 0.6 * (float(rnd()) - 0.5)
+        out = numpy.array((math.cos(turn), math.sin(turn), 0))
+        lean, span = math.radians(70 - 52 * t + 10 * (float(rnd()) - 0.5)), high * (0.92 + 0.2 * t) * (0.88 + 0.2 * float(rnd()))
+        s = numpy.linspace(0, 1, 19)
+        angle = math.radians(3) + 1.25 * lean * s**1.7
+        steps = numpy.sin(angle)[:, None] * out + numpy.cos(angle)[:, None] * numpy.array((0, 0, 1))
+        line = out * 0.03 * high * (1.2 - t) + numpy.concatenate([[(0, 0, 0)], ((steps[1:] + steps[:-1]) / 2).cumsum(axis=0) * span / 18])
+        parts.add(*skin(line, high**0.7 * (0.0085 - 0.007 * s**0.6), 7), 0, float(rnd()))
+        side, piece, pairs = numpy.cross((0, 0, 1), out), 0.02 + 0.96 * float(rnd()), 27
+        for j in range(pairs):
+            q = j / (pairs - 1)
+            size = math.sin(math.pi * (0.16 + 0.76 * q)) ** 0.8 * (0.9 + 0.2 * float(rnd()))
+            for hand in (-1, 1):
+                at, way = along(line, 0.36 + 0.63 * q + 0.008 * hand)
+                up, spread = numpy.cross(way, side) * 1.0, math.radians(58 - 34 * q + 8 * (float(rnd()) - 0.5))
+                up *= numpy.sign(up[2]) or 1
+                to = unit(way * math.cos(spread) + (side * hand * 0.9 + up * 0.42) * math.sin(spread))
+                leaves.append((at, to, 0.35 * hand + 0.3 * (float(rnd()) - 0.5), size, piece))
+    set_leaves(parts, blade, *zip(*leaves))
+
+
+def snake(parts, d, rnd):
+    """A snake plant: stiff upright blades with pale edges, each a little twisted."""
+    high, many = d["h"], int(d.get("leaves", 13))
+    wide, turn = (d["size"][1] if len(d.get("size") or ()) > 1 else 0.085 * high**0.6), float(rnd()) * math.tau
+    rows, across = 24, numpy.array((-1, -0.86, -0.84, -0.4, 0, 0.4, 0.84, 0.86, 1))
+    for i in range(many):
+        t = i / max(many - 1, 1)
+        turn += GOLDEN + 0.6 * (float(rnd()) - 0.5)
+        out = numpy.array((math.cos(turn), math.sin(turn), 0))
+        tall = high * (0.5 + 0.5 * (1 - t) ** 0.7) * (0.88 + 0.12 * float(rnd()) if i else 1)
+        s = numpy.linspace(0, 1, rows + 1)
+        lean = math.radians(3 + 15 * t * (0.6 + 0.8 * float(rnd())))
+        line = out * 0.11 * high**0.5 * t**0.6 * 0.6 + (s * tall)[:, None] * unit(out * math.tan(lean) + (0, 0, 1)) + (0.05 * tall * s**2)[:, None] * out
+        half = 0.5 * wide * (0.75 + 0.35 * float(rnd())) * numpy.interp(s, (0, 0.1, 0.45, 0.8, 0.93, 1), (0.55, 0.68, 1, 0.78, 0.38, 0.01))
+        a = turn + math.pi / 2 + 1.5 * (float(rnd()) - 0.5) + (float(rnd()) - 0.5) * 1.8 * s + 0.12 * numpy.sin(9 * s + turn)
+        u = numpy.stack([numpy.cos(a), numpy.sin(a), 0 * a], axis=1)[:, None]
+        v = numpy.stack([-numpy.sin(a), numpy.cos(a), 0 * a], axis=1)[:, None]
+        fold = 0.32 * across[None, :, None] ** 2 * half[:, None, None]
+        co = line[:, None] + half[:, None, None] * across[None, :, None] * u + fold * v
+        n = len(across)
+        faces = [(k * n + j, k * n + j + 1, (k + 1) * n + j + 1, (k + 1) * n + j) for k in range(rows) for j in range(n - 1)]
+        pale = [int(j in (0, n - 2)) for _ in range(rows) for j in range(n - 1)]
+        parts.add(co.reshape(-1, 3), faces, pale, 0.02 + 0.96 * float(rnd()))
+
+
+def olive(parts, d, rnd):
+    """A small olive tree: a thin trunk, and narrow grey-green leaves on fine twigs."""
+    tree(parts, {"leaves": 2600, "size": [0.052 * d["h"] ** 0.3, 0.0115 * d["h"] ** 0.3], "r": [0.0085 * d["h"] ** 0.8], **d}, rnd)
+
+
+def branch(parts, d, rnd):
+    """A dry branch with its twigs, for a vase."""
+    high = d["h"]
+    r = (d.get("r") or [0.0055 * high**0.6])[0]
+
+    def twig(start, way, long, thick, level):
+        line = grow(rnd, start, way, long, 0.17, 0.05, max(9 - 2 * level, 4))
+        parts.add(*skin(line, numpy.linspace(thick, 0.28 * thick, len(line)), 7 - level), 0, float(rnd()))
+        many = (7, 3, 0)[level]
+        turn = float(rnd()) * math.tau
+        for i in range(many):
+            t = (0.28, 0.2)[level] + (0.66, 0.6)[level] * (i + 0.7 * float(rnd())) / many
+            at, to = along(line, t)
+            turn += math.pi + 1.2 * (float(rnd()) - 0.5)  # on both sides in turn
+            grows = long * (0.5 - 0.3 * t) * (0.7 + 0.6 * float(rnd()))
+            twig(at, aside(to, math.radians(28 + 22 * float(rnd())), turn), grows, thick * (1 - 0.72 * t) * 0.62, level + 1)
+
+    twig((0, 0, 0), numpy.array((0.0, 0.0, 1.0)), high, r, 0)
+
+
+def tree(parts, d, rnd):
+    """A tree: a trunk, branches in all directions, twigs on them, and leaves on those."""
+    high, many = d["h"], int(d.get("leaves", 42000))
+    long, wide = [*(d.get("size") or [0.027 * high**0.6]), 0][:2]
+    r = (d.get("r") or [0.0155 * high])[0]
+    ends = []  # where leaves grow
+
+    def limb(start, way, span, thick, level):
+        line = grow(rnd, start, way, span, (0.05, 0.16, 0.2, 0.22)[level], (0.04, 0.07, 0.04, 0)[level], (12, 8, 6, 4)[level])
+        thin = thick * (0.14 if level == 0 else 0.25)
+        t = numpy.linspace(0, 1, len(line))
+        radii = thick + (thin - thick) * t**0.8
+        if level == 0:  # wider where it comes out of the ground
+            near = numpy.concatenate([t[1] * numpy.linspace(0, 1, 7)[:-1] ** 1.5, t[1:]])
+            stem = numpy.stack([numpy.interp(near, t, numpy.array(line)[:, i]) for i in range(3)], axis=1)
+            radii = numpy.interp(near, t, radii) * (1 + 0.75 * numpy.exp(-near * span / (2.2 * thick)))
+            parts.add(*skin(stem, radii, 14), 1, float(rnd()))
+        else:
+            parts.add(*skin(line, radii, (14, 8, 5, 4)[level]), 1, float(rnd()))
+        if level >= 2:
+            ends.append((line, span))
+        if level == 3:
+            return
+        turn = float(rnd()) * math.tau
+        count, low = (19, 8, 5)[level], (0.27, 0.22, 0.15)[level]
+        for i in range(count):
+            t = low + (1 - low) * (i + 0.8 * float(rnd())) / count
+            at, to = along(line, t)
+            turn += GOLDEN + 0.5 * (float(rnd()) - 0.5)
+            if level == 0:
+                part = (t - low) / (1 - low)
+                reach = 0.36 * high * math.sin(math.pi * (0.2 + 0.72 * part)) * (0.8 + 0.35 * float(rnd()))
+                angle = math.radians(72 - 42 * part)
+            else:
+                reach, angle = span * (0.52 - 0.26 * t) * (0.75 + 0.5 * float(rnd())), math.radians(38 + 20 * float(rnd()))
+            limb(at, aside(to, angle, turn), reach, thick * (1 - 0.8 * t) * (0.36 if level == 0 else 0.55), level + 1)
+
+    limb((0, 0, -0.02 * high), numpy.array((0.0, 0.0, 1.0)), 0.86 * high, r, 0)
+    if not many:
+        return
+    wide = wide or 0.6 * long
+    # Two faces each, folded along the middle.
+    half = [(0.2, 0.36, 0.03), (0.52, 0.5, 0.04), (0.82, 0.3, -0.04)]
+    one = numpy.array([(0, 0, 0), (0.5, 0, -0.05), (1, 0, -0.13), *half, *((x, -y, z) for x, y, z in half)]) * (long, wide, long)
+    place = numpy.array([(0, 0, 0), (0.5, 0, 1), (1, 0, 0), *((x, side, 1) for side in (1, -1) for x, _, _ in half)], dtype=numpy.float64)
+    # All at once, as there are thousands: which twig, where on it, and in which direction away from it.
+    spans = numpy.array([span for _, span in ends])
+    twig = numpy.searchsorted(numpy.cumsum(spans) / spans.sum(), rnd(many)).clip(0, len(ends) - 1)
+    points, long_ones = numpy.concatenate([line for line, _ in ends]), numpy.array([len(line) for line, _ in ends])
+    t = (0.15 + 0.85 * rnd(many)) * (long_ones[twig] - 1)
+    i = numpy.minimum(t.astype(int), long_ones[twig] - 2)
+    f, i = (t - i)[:, None], i + (numpy.cumsum(long_ones) - long_ones)[twig]
+
+    def units(v):
+        return v / numpy.maximum(numpy.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+
+    way = units(points[i + 1] - points[i])
+    u = units(numpy.cross(way, numpy.where(abs(way[:, 2:]) < 0.95, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))))
+    angle, turn = numpy.radians(35 + 40 * rnd(many))[:, None], (rnd(many) * math.tau)[:, None]
+    to = way * numpy.cos(angle) + (u * numpy.cos(turn) + numpy.cross(way, u) * numpy.sin(turn)) * numpy.sin(angle)
+    set_leaves(parts, (one, [(0, 1, 2, 5, 4, 3), (0, 6, 7, 8, 2, 1)], place), points[i] * (1 - f) + points[i + 1] * f, units(to + (0, 0, 0.1)),
+               1.6 * (rnd(many) - 0.5), 0.65 + 0.7 * rnd(many), 0.02 + 0.96 * rnd(many))
+
+
+def small_leaf(long):
+    """A leaf of two faces, folded along its middle."""
+    half = [(0.2, 0.3, 0.03), (0.52, 0.42, 0.04), (0.82, 0.27, -0.03)]
+    verts = numpy.array([(0, 0, 0), (0.5, 0, -0.04), (1, 0, -0.08), *half, *((x, -y, z) for x, y, z in half)]) * (long, 0.6 * long / 0.84, long)
+    place = numpy.array([(0, 0, 0), (0.5, 0, 1), (1, 0, 0), *((x, s, 1) for s in (1, -1) for x, _, _ in half)], dtype=numpy.float64)
+    return verts, [(0, 1, 2, 5, 4, 3), (0, 6, 7, 8, 2, 1)], place
+
+
+def far_leaf(long):
+    """A leaf of one face, for those that nobody looks at from near."""
+    verts = numpy.array([(0, 0, 0), (0.5, -0.3, 0.05), (1, 0, -0.05), (0.5, 0.3, 0.05)]) * long
+    return verts, [(0, 1, 2, 3)], numpy.array([(0, 0, 0), (0.5, -1, 0), (1, 0, 0), (0.5, 1, 0)], dtype=numpy.float64)
+
+
+def shrub(parts, d, rnd, half):
+    """Clumps of leaves that have grown together, each with its own green, down to the ground."""
+    def units(v):
+        return v / numpy.maximum(numpy.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+
+    n = 17
+    k = (numpy.arange(n) + 0.3 + 0.4 * rnd(n)) / n
+    z, turn = 0.97 - 1.3 * k, math.tau * rnd() + GOLDEN * numpy.arange(n) + 0.7 * rnd(n)
+    flat = numpy.sqrt(1 - z * z)
+    middles = numpy.stack([numpy.cos(turn) * flat, numpy.sin(turn) * flat, 0.85 * z], axis=1) * (0.5 + 0.28 * rnd(n))[:, None]
+    middles, big = numpy.concatenate([middles, [(0, 0, -0.15)]]), numpy.append(0.25 + 0.17 * rnd(n), 0.52)
+    wave, shift = units(rnd((6, 3)) * 2 - 1) * numpy.linspace(7, 19, 6)[:, None], math.tau * rnd(6)
+
+    def skin_of(u, inside=1.0):
+        """How far out the clumps reach in these directions: the points, the ways out of there, and which clump it is."""
+        along = u @ middles.T
+        through = along**2 - (middles**2).sum(axis=1) + big**2  # below 0: it passes this clump by
+        far = numpy.where(through > 0, along + numpy.sqrt(numpy.maximum(through, 0)), 0)
+        one = far.argmax(axis=1)
+        p = u * far.max(axis=1)[:, None]
+        out = units(p - middles[one])
+        return p * ((1 + 0.035 * numpy.sin(p @ wave.T + shift).sum(axis=1) / 2) * inside)[:, None], out, one
+
+    long = min(0.042 * float(half.max()) ** 0.25, 0.3 * float(half.min()))
+    w, l, h = 2 * half
+    area = 1.15 * (0.8 * (w + l) * 2 * h + w * l)  # with its clumps
+    many = int(d.get("leaves", 0)) or int(min(5.5 * area / (0.36 * long * long), 60000))
+    if not d.get("leaves"):
+        long = math.sqrt(5.5 * area / (0.36 * many))
+    low = -0.42  # what is below this is cut off by the ground
+    shoots = min(int(25 + 130 * float(half.min())), many // 14)
+    on_shoots = shoots * 9
+    u = units(rnd((4 * many + 2000, 3)) * 2 - 1)
+    p, out, one = skin_of(u, 1 - min(0.3, 0.1 / float(half.min())) * rnd(len(u)) ** 1.6)
+    above = numpy.flatnonzero(p[:, 2] > low)
+    ends = p[above]
+    above = above[: many - on_shoots]
+    p, out, one = p[above], out[above], one[above]
+    many = len(p) + on_shoots
+    # Shoots grow out of it, mostly upwards, with leaves on both sides in turn.
+    from_there = numpy.flatnonzero(p[:, 2] > -0.1)[(rnd(shoots) * (p[:, 2] > -0.1).sum()).astype(int)]
+    ways = units(out[from_there] * 0.8 + (0, 0, 0.75) + 0.5 * (rnd((shoots, 3)) - 0.5))
+    reach = (0.1 + 0.24 * rnd(shoots) ** 1.7)[:, None, None]
+    t = numpy.linspace(0.1, 1, 9)[None, :, None]
+    tips = (p[from_there][:, None] + ways[:, None] * t * reach).reshape(-1, 3)
+    aside_of = numpy.repeat(ways, 9, axis=0)
+    away = numpy.tile([1, -1, 1, -1, 1, -1, 1, -1, 0], shoots)[:, None] * units(numpy.cross(aside_of, (0.3, 0.2, 1)))
+    to = numpy.concatenate([0.45 * out / half * half.min() + 1.15 * (rnd((len(p), 3)) - 0.5) + (0, 0, 0.3), aside_of + 0.9 * away + 0.3 * (rnd((on_shoots, 3)) - 0.5)])
+    green = numpy.concatenate([(rnd(n + 1)[one] * 0.55 + 0.45 * rnd(len(p))), 0.75 + 0.25 * rnd(on_shoots)])
+    size = numpy.concatenate([0.65 + 0.7 * rnd(len(p)), numpy.tile(numpy.linspace(0.95, 0.5, 9), shoots)])
+    # As large as was asked for, with its leaves, and down to the ground.
+    p, ends = numpy.concatenate([p, tips]), numpy.concatenate([ends, tips])
+    least, most = ends.min(axis=0), ends.max(axis=0)
+    least[2] = low
+    grow_to, middle = (2 * half - 0.6 * long) / (most - least), (least + most) / 2
+
+    def placed(q):
+        return (q - middle) * grow_to + (0, 0, half[2])
+
+    p = placed(p)
+    near = p[:, 2] < long  # no leaf grows into the ground
+    to[near, 2] = abs(to[near, 2])
+    set_leaves(parts, small_leaf(long), p, units(to), 1.8 * (rnd(many) - 0.5), size, 0.02 + 0.96 * green)
+    grid = numpy.linspace(-1, 1, 11)
+    for axis in range(3):
+        for at in (-1, 1):
+            a, b = (v.ravel() for v in numpy.meshgrid(grid, grid, indexing="ij"))
+            inner, _, _ = skin_of(units(numpy.insert(numpy.stack([a, b], axis=1), axis, at, axis=1)), 0.8)
+            inner[:, 2] = numpy.maximum(inner[:, 2], low)
+            faces = [(i * 11 + j, i * 11 + j + 1, i * 11 + j + 12, i * 11 + j + 11) for i in range(10) for j in range(10)]
+            parts.add(placed(inner), faces, 1)
+
+
+def rock(parts, d, rnd):
+    """A boulder: broken faces whose edges the weather has rounded, with chips and hollows. It is closed, and exactly as
+    large as asked for."""
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)
+    p = numpy.array([v.co for v in bm.verts], dtype=numpy.float64)
+    faces = numpy.array([[v.index for v in f.verts] for f in bm.faces])
+    bm.free()
+    way = rnd((16, 3)) * 2 - 1
+    way /= numpy.linalg.norm(way, axis=1)[:, None]
+    far = 0.7 + 0.3 * rnd(16)
+    p /= (((numpy.maximum(p @ way.T, 0) / far) ** 14).sum(axis=1) + 0.8**14)[:, None] ** (1 / 14)
+    start = Vector(100 * rnd(3))
+    for wide, deep, chips in (0.9, 0.12, False), (0.55, 0.16, True), (0.3, 0.05, False), (0.17, 0.035, True), (0.09, 0.012, False):
+        level = [noise.voronoi(v)[0][0] if chips else noise.fractal(v, 1, 2, 2) for v in (Vector(v) / wide + start for v in p)]
+        p *= (1 + deep * numpy.array(level))[:, None]
+    low, high = p.min(axis=0), p.max(axis=0)
+    parts.add((p - (low + high) / 2) / (high - low) * numpy.array(d["size"]), faces)
+
+
+def ice(parts, d, rnd):
+    """An ice cube that has begun to melt: round edges, and faces that are no longer quite flat. It is closed, and exactly
+    as large as asked for."""
+    half, n, at, verts, faces = numpy.array(d["size"], dtype=numpy.float64) / 2, 44, {}, [], []
+    for axis in range(3):
+        for side in (-1, 1):
+            grid = numpy.empty((n + 1, n + 1), dtype=int)
+            for i in range(n + 1):
+                for j in range(n + 1):
+                    p = [0, 0, 0]
+                    p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3] = side * n, 2 * i - n, 2 * j - n
+                    if tuple(p) not in at:
+                        at[tuple(p)] = len(verts)
+                        verts.append(p)
+                    grid[i, j] = at[tuple(p)]
+            q = numpy.stack([grid[:-1, :-1], grid[1:, :-1], grid[1:, 1:], grid[:-1, 1:]], axis=-1).reshape(-1, 4)
+            faces.append(q if side > 0 else q[:, ::-1])
+    # More points near the edges, which are what bends.
+    p = numpy.sin(numpy.array(verts) / n * 1.25) / math.sin(1.25) * half
+    size = 2 * float(half.min())
+    inner = half - 0.105 * size
+    core = numpy.clip(p, -inner, inner)
+    out = (p - core) / numpy.maximum(numpy.linalg.norm(p - core, axis=1), 1e-12)[:, None]
+    p, start = core + out * 0.105 * size, Vector(100 * rnd(3))
+    for wide, deep in (0.36, 0.013), (0.15, 0.0038), (0.06, 0.0006):
+        p = p + out * deep * size * numpy.array([noise.noise(Vector(v) / (wide * size) + start) for v in p])[:, None]
+    low, high = p.min(axis=0), p.max(axis=0)
+    parts.add((p - (low + high) / 2) / (high - low) * 2 * half, numpy.concatenate(faces))
+
+
+def bush(parts, d, rnd):
+    """Leaves close together and a dark inside: a shrub of several clumps, with shoots that stick out of it, or a clipped
+    hedge with its flat sides if it is long."""
+    half = numpy.array(d["size"], dtype=numpy.float64) / 2
+    if max(half[:2]) <= 1.8 * min(half[:2]):
+        return shrub(parts, d, rnd, half)
+    power, bulge = 9.0, 0.02
+    long = min(0.034 * float(half.max()) ** 0.25, 0.3 * float(half.min()))
+    w, l, h = 2 * half
+    sides = numpy.array([l * h, l * h, w * h, w * h, w * l])
+    many, leaf = int(d.get("leaves", 0)) or int(5.5 * sides.sum() / (0.36 * long * long)), small_leaf
+    if many > 60000 and not d.get("leaves"):
+        # A long one is seen from afar: more and simpler leaves, or they would be as large as hands.
+        many, leaf = int(min(3 * sides.sum() / (0.3 * long * long), 130000)), far_leaf
+        long = math.sqrt(3 * sides.sum() / (0.3 * many))
+    wobble = [rnd(3) * 2 - 1 for _ in range(9)], math.tau * rnd(9)
+
+    def skin_of(q, inside=1.0):
+        """Points on a cube of half size 1 pushed to the surface, which isn't quite even."""
+        q = q / ((abs(q) ** power).sum(axis=1) ** (1 / power))[:, None]
+        p = q * half
+        size = 1 + bulge * sum(numpy.sin(p @ (w / numpy.linalg.norm(w)) * (5 + 2.5 * k) + s) for k, (w, s) in enumerate(zip(*wobble))) / 3
+        return p * (size * inside)[:, None], q
+
+    side, q = numpy.searchsorted(numpy.cumsum(sides) / sides.sum(), rnd(many)).clip(0, 4), 2 * rnd((many, 3)) - 1
+    for k, (axis, at) in enumerate(((0, -1), (0, 1), (1, -1), (1, 1), (2, 1))):
+        q[side == k, axis] = at
+    p, q = skin_of(q, 1 - min(0.3, 0.1 / float(half.min())) * rnd(many) ** 1.6)
+    out = numpy.sign(q) * abs(q) ** (power - 1) / half
+    out /= numpy.linalg.norm(out, axis=1)[:, None]
+    to = 0.45 * out + 1.15 * (rnd((many, 3)) - 0.5) + (0, 0, 0.3)
+    to /= numpy.linalg.norm(to, axis=1)[:, None]
+    # As large as was asked for, with the leaves, and down to the ground.
+    p *= 1 - 0.3 * long / half
+    low = float(p[:, 2].min())
+    p[:, 2] = numpy.where(p[:, 2] < 0, p[:, 2] * (half[2] - 0.2 * long) / -low, p[:, 2])
+    up = (0, 0, half[2])
+    set_leaves(parts, leaf(long), p + up, to, 1.8 * (rnd(many) - 0.5), 0.65 + 0.7 * rnd(many), 0.02 + 0.96 * rnd(many))
+    grid = numpy.linspace(-1, 1, 9)
+    for axis in range(3):
+        for at in (-1, 1):
+            a, b = (v.ravel() for v in numpy.meshgrid(grid, grid, indexing="ij"))
+            inner, _ = skin_of(numpy.insert(numpy.stack([a, b], axis=1), axis, at, axis=1), numpy.full(81, 0.78))
+            inner[:, 2] = numpy.maximum(numpy.where(inner[:, 2] < 0, inner[:, 2] / 0.74, inner[:, 2]), -half[2])
+            faces = [(i * 9 + j, i * 9 + j + 1, i * 9 + j + 10, i * 9 + j + 9) for i in range(8) for j in range(8)]
+            parts.add(inner + up, faces, 1)
+
+
+def book(parts, d, rnd):
+    """A bound book: a cover with a round back, and the block of pages set back in it. Its thinnest side is how thick it
+    is and its longest how high. The back is on the left, and at the front if it stands."""
+    size = [*(d.get("size") or [0.15, 0.22, 0.03])]
+    size += [0.03] * (3 - len(size))
+    flat = min(range(3), key=lambda i: size[i])
+    thick = size.pop(flat)
+    # As it lies: `w` from its back to the front edge, `l` along the back.
+    along_y = size[1] >= size[0]
+    (w, l), h = size if along_y else size[::-1], thick
+    cover, back, over = min(0.0028, h / 6), 0.3 * h, min(0.004, w / 20)
+    half = numpy.linspace(0, math.pi, 9)
+    out = [(-w / 2 + back * (1 - math.sin(a)), -h / 2 * math.cos(a)) for a in half]
+    inner = [(-w / 2 + cover + back * (1 - math.sin(a)), -(h / 2 - cover) * math.cos(a)) for a in half]
+    outline = [(w / 2, -h / 2), *out[::1], (w / 2, h / 2), (w / 2, h / 2 - cover), *inner[::-1], (w / 2, cover - h / 2)]
+
+    def put(outline, l, caps, slot, leaf=None):
+        n = len(outline)
+        verts = numpy.array([(x, y, z) for y in (-l / 2, l / 2) for x, z in outline])
+        if not along_y:
+            verts = verts[:, [1, 0, 2]] * (1, -1, 1)
+        faces = [f[::-1] for f in caps] + [tuple(n + i for i in f) for f in caps]
+        faces += [((i + 1) % n, n + (i + 1) % n, n + i, i) for i in range(n)]
+        parts.add(standing(verts, flat), faces, slot, float(rnd()), leaf)
+
+    n = len(outline)
+    put(outline, l, [(i, i + 1, n - 2 - i, n - 1 - i) for i in range(n // 2 - 1)], 0)
+    # The pages are a little hollow at the front, as the round back pushes them.
+    z = h / 2 - cover - 1e-5
+    edge = [(w / 2 - over - 0.12 * h * (1 - t * t), z * t) for t in numpy.linspace(-1, 1, 9)]
+    edge += [(-w / 2 + back + cover, z), (-w / 2 + back + cover, -z)]
+    put(edge[::-1], l - 2 * over, [tuple(range(len(edge)))], 1, numpy.array([(q, 0, 1) for _ in "ab" for _, q in edge[::-1]]))
+
+
+def room(parts, d, rnd):
+    """Walls and a ceiling around a space, with skirting boards. It has no floor; its walls go down below that, so that
+    no light comes in under them."""
+    w, l, h = (v / 2 if i < 2 else v for i, v in enumerate(d["size"]))
+    wall, high = d.get("wall", 0.15), min(d.get("skirt", 0.1), h / 2)
+    deep = 0.015 if high else 0
+    rings = [(wall, -0.1), (wall, h + wall), (0, h)]
+    rings += [(0, high), (0.003 - deep, high), (-deep, high - 0.003)] if high else []
+    rings += [(-deep, -0.1)]
+    verts = [(x * (w + out), y * (l + out), z) for out, z in rings for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    n = len(rings)
+
+    def band(a, b):
+        return [(4 * a + i, 4 * a + (i + 1) % 4, 4 * b + (i + 1) % 4, 4 * b + i) for i in range(4)]
+
+    parts.add(verts, [*band(0, 1), (4, 5, 6, 7), (11, 10, 9, 8), *band(n - 1, 0), *(f for i in range(2, 3 if high else n - 1) for f in band(i, i + 1))])
+    if high:
+        parts.faces += [f for i in range(3, n - 1) for f in band(i, i + 1)]
+        parts.slots += [1] * 4 * (n - 4)
+
+
+HAIRS = 480000  # at most, on one part
+
+
+def few_corners(bm, most=3):
+    """Blender leaves some faces without hairs where triangles, quads and others are mixed."""
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > most])
+    bm.normal_update()
+
+
+def small_faces(me, around, size):
+    """Cuts the large faces that hairs stand on, so that these can be closer together in one place than in another."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    few_corners(bm, 4)
+    for _ in range(12):
+        bm.normal_update()
+        top = [f for f in bm.faces if around or f.normal.z > 0.5]
+        edges = {e for f in top for e in f.edges if e.calc_length() > 1.5 * size}
+        if not edges:
+            break
+        cuts = min(max(int(max(e.calc_length() for e in edges) / size), 1), 80) if all(len(f.verts) == 4 for f in top) and len(top) < 9 else 1
+        bmesh.ops.subdivide_edges(bm, edges=list(edges), cuts=cuts, use_grid_fill=True)
+        few_corners(bm, 4)
+    few_corners(bm)
+    bm.to_mesh(me)
+    bm.free()
+
+
+def low_things(scene, ob, reach):
+    """What lies on a lawn or a rug so flat that hairs would come through: the middle, the size and the detail of each."""
+    deps, out = bpy.context.evaluated_depsgraph_get(), []
+    inside = ob.matrix_world.inverted()
+    here = box(numpy.array([ob.matrix_world @ Vector(c) for c in ob.bound_box]))
+    for o in scene.objects:
+        if o is ob or o.type != "MESH" or o.hide_render or not o.visible_get():
+            continue
+        there = box(numpy.array([o.matrix_world @ Vector(c) for c in o.bound_box]))
+        if (there[0] > here[1] + [0, 0, reach]).any() or (there[1] < here[0]).any():
+            continue
+        me = o.evaluated_get(deps).data
+        n, m = len(me.polygons), numpy.array(o.matrix_world)
+        mid = numpy.empty(n * 3, dtype=numpy.float32)
+        me.polygons.foreach_get("center", mid)
+        mid = mid.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+        up = (normals(me) @ numpy.linalg.inv(m[:3, :3]))[:, 2] > 0
+        flat = []
+        for i in numpy.flatnonzero(up & (mid[:, 2] < here[1][2] + reach) & (mid[:, 2] > here[0][2]))[:4000]:
+            start = Vector((*mid[i][:2], here[1][2] + 1))
+            hit, at, _, _ = ob.ray_cast(inside @ start, inside.to_3x3() @ Vector((0, 0, -1)))
+            if hit and 0 < mid[i][2] - (ob.matrix_world @ at).z < reach:
+                flat.append(i)
+        if flat:
+            faces = [box(numpy.array([o.matrix_world @ me.vertices[v].co for v in me.polygons[i].vertices])) for i in flat]
+            low, high = numpy.min([f[0] for f in faces], axis=0), numpy.max([f[1] for f in faces], axis=0)
+            out.append((low[:2], high[:2], min(max(float((f[1] - f[0])[:2].min()) for f in faces), float((high - low)[:2].min()))))
+    return out
+
+
+def make_way(scene, ob, long):
+    """The points of a lawn or a rug that something flat lies on. Its faces get smaller along the edge of that."""
+    things = low_things(scene, ob, 1.3 * long)
+    if not things or ob.data.users > 1:
+        return numpy.zeros(len(ob.data.vertices), dtype=bool)
+    deps, world, seen = bpy.context.evaluated_depsgraph_get(), ob.matrix_world, {}
+
+    def under(v):
+        if v not in seen:
+            start, left = world @ v.co + Vector((0, 0, 1e-5)), 1.3 * long
+            while True:
+                hit, at, _, _, other, _ = scene.ray_cast(deps, start, Vector((0, 0, 1)), distance=left)
+                if not hit or other.original is not ob:
+                    break
+                left -= at.z - start.z + 1e-5
+                start = at + Vector((0, 0, 1e-5))
+            seen[v] = hit
+        return seen[v]
+
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    fresh = set(bm.faces)
+    for _ in range(14):
+        edges = set()
+        for f in fresh if len(bm.faces) < 60000 else ():
+            f.normal_update()
+            if f.normal.z <= 0.5:
+                continue
+            p = [world @ v.co for v in f.verts]
+            size = max((p[i] - p[i - 1]).length for i in range(len(p)))
+            if size <= 0.8 * long:
+                continue
+            (x, y), (x2, y2) = ((fit(c.x for c in p), fit(c.y for c in p)) for fit in (min, max))
+            near = [t for t in things if x < t[1][0] and x2 > t[0][0] and y < t[1][1] and y2 > t[0][1]]
+            if near and (size > 0.5 * min(t[2] for t in near) or len({under(v) for v in f.verts}) > 1):
+                edges |= {e for e in f.edges if e.calc_length() > 0.5 * max(e.calc_length() for e in f.edges)}
+        if not edges:
+            break
+        ends = {v for e in edges for v in e.verts}
+        cut = bmesh.ops.subdivide_edges(bm, edges=list(edges), cuts=1, use_grid_fill=True)
+        ends |= {v for v in cut["geom_inner"] + cut["geom_split"] if isinstance(v, bmesh.types.BMVert)}
+        ends = [v for v in ends if v.is_valid]
+        bmesh.ops.triangulate(bm, faces=list({f for v in ends for f in v.link_faces if len(f.verts) > 4}))
+        fresh = {f for v in ends for f in v.link_faces}
+    few_corners(bm)
+    bm.verts.index_update()
+    gone = numpy.zeros(len(bm.verts), dtype=bool)
+    for v in bm.verts:
+        gone[v.index] = under(v)
+    bm.to_mesh(ob.data)
+    bm.free()
+    return gone
+
+
+def tend_hairs(scene):
+    """Leaves out the hairs under what lies on them. A lawn too large for grass all over has it where the camera looks,
+    less and less far away."""
+    for ob in list(scene.objects):
+        system = next((s for s in getattr(ob, "particle_systems", ()) if s.name == "Hairs"), None)
+        if system is None or ob.type != "MESH" or ob.data.library:
+            continue
+        p, me = system.settings, ob.data
+        group = ob.vertex_groups.get(system.vertex_group_density) if system.vertex_group_density else None
+        bare = make_way(scene, ob, p.hair_length) if upright_now(ob) else numpy.zeros(len(me.vertices), dtype=bool)
+        size = numpy.empty(len(me.polygons), dtype=numpy.float32)
+        me.polygons.foreach_get("area", size)
+        on = normals(me)[:, 2] > 0.5 if group or bare.any() else numpy.ones(len(size), dtype=bool)
+        scale = float(numpy.prod(numpy.abs(ob.matrix_world.to_scale()))) ** (1 / 3)
+        close = (5 / p.hair_length) ** 2  # how many on a square meter hide the ground
+        faces, of = (numpy.empty(n, dtype=numpy.int32) for n in (len(me.polygons), len(me.loops)))
+        me.polygons.foreach_get("loop_start", faces)
+        me.loops.foreach_get("vertex_index", of)
+        sides = numpy.diff(numpy.append(faces, len(of)))
+        weight = numpy.ones(len(me.vertices))
+        far = how_far(scene, ob, p.hair_length) if float(size[on].sum()) * close > 2 * HAIRS else None
+        if far is not None:
+            mean = numpy.add.reduceat(far[of], faces) / sides
+            low, high = 0.0, 1e4
+            for _ in range(40):  # as far from the camera as there are enough hairs to hide the ground
+                reach = (low + high) / 2
+                many = float((size[on] * numpy.minimum(1, (reach / numpy.maximum(mean[on], 1e-6)) ** 2)).sum()) * close * scale ** 2
+                low, high = (reach, high) if many < HAIRS else (low, reach)
+            weight = numpy.minimum(1, (low / numpy.maximum(far, 1e-6)) ** 2)
+            p.count, p.radius_scale = HAIRS // 8, 0.06 * p.hair_length
+        elif not bare.any() and (group is None or "bare" not in group.name):
+            continue
+        # A group of the same points with other numbers; its name tells that some may be bare.
+        stands = numpy.zeros(len(weight), dtype=bool)
+        stands[of[numpy.repeat(on, sides)]] = True
+        group = group or ob.vertex_groups.new(name="Hairs")
+        group.name = "Hairs, some bare" if bare.any() else "Hairs"
+        system.vertex_group_density = group.name
+        group.remove(numpy.flatnonzero(~stands | bare).tolist())
+        steps = numpy.maximum(numpy.ceil(weight * 200), 1) / 200
+        for w in numpy.unique(steps[stands & ~bare]):
+            group.add(numpy.flatnonzero(stands & ~bare & (steps == w)).tolist(), float(w), "REPLACE")
+
+
+def upright_now(ob):
+    return (ob.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized().z > 0.7
+
+
+def how_far(scene, ob, long):
+    """How far each point is from the camera, at its nearest if that moves; what it doesn't see counts as farther."""
+    cam = scene.camera
+    if cam is None or cam.type != "CAMERA" or cam.data.type != "PERSP":
+        return None
+    wide = [0.6 * cam.data.sensor_width / cam.data.lens * v for v in (1, scene.render.resolution_y / max(scene.render.resolution_x, 1))]
+    moves = any(o.animation_data or o.constraints for o in (cam, cam.parent) if o)
+    now = scene.frame_current
+    co = numpy.column_stack([coords(ob.data), numpy.ones(len(ob.data.vertices))]) @ numpy.array(ob.matrix_world).T
+    far = numpy.full(len(co), 1e9)
+    for f in numpy.unique(numpy.linspace(scene.frame_start, scene.frame_end, 8).astype(int)) if moves else [now]:
+        if f != scene.frame_current:
+            scene.frame_set(int(f))
+        at = (co @ numpy.array(cam.matrix_world.normalized().inverted()).T)[:, :3]
+        away = numpy.linalg.norm(at, axis=1)
+        out = numpy.maximum(abs(at[:, 0]) / wide[0], abs(at[:, 1]) / wide[1]) > numpy.maximum(-at[:, 2], 0) + 4 * long + 0.05 * away
+        far = numpy.minimum(far, numpy.where(out, 5 * away, away))
+    if scene.frame_current != now:
+        scene.frame_set(now)
+    return far
+
+
+def grow_hairs(ob, step):
+    """Hairs on the top of a shape, or all around it: the pile of a rug, the grass of a lawn, the fur of an animal."""
+    me, long = ob.data, step["height"]
+    for old in [m for m in ob.modifiers if m.type == "PARTICLE_SYSTEM" and m.name == "Hairs"]:
+        ob.modifiers.remove(old)
+    if long <= 0:
+        return
+    area = sum(f.area for f in me.polygons if step["around"] or f.normal.z > 0.5)
+    if not area:
+        raise Fail("no side of it looks up, for hairs to stand on; write fur %s for hairs all around" % short(long))
+    # Fur is thin, and there is much of it; what stands only on top is grass or the yarn of a rug, in tufts.
+    yarn = not step["around"] and long < 0.04
+    thin = min(0.06 * long, 0.0004 + 0.006 * long) if step["around"] else (0.13 if yarn else 0.06) * long
+    tuft = 16 if yarn else 8
+    dense = 1.5 / (long * thin)
+    large = not step["around"] and area * dense > 2 * HAIRS
+    grass = not step["around"] and not yarn
+    small_faces(me, step["around"], max(math.sqrt(area) / 60, 4 * long) if large or grass else 1e9)
+    faces = [f for f in me.polygons if step["around"] or f.normal.z > 0.5]
+    ob.modifiers.new("Hairs", "PARTICLE_SYSTEM")
+    system = ob.particle_systems[-1]
+    system.name = "Hairs"
+    system.seed = step.get("seed", 0)
+    p = system.settings
+    if len(faces) < len(me.polygons):
+        group = ob.vertex_groups.new(name="Hairs")
+        group.add(sorted({v for f in faces for v in f.vertices}), 1, "REPLACE")
+        system.vertex_group_density = group.name
+        area = sum(f.area for f in me.polygons if f.normal.z > -0.5)
+    if grass:
+        # Grass grows in patches, higher here and lower there.
+        patches = ob.vertex_groups.new(name="Hair length")
+        for v in me.vertices:
+            start = v.co / long + Vector((step.get("seed", 0) % 997, 0, 0))
+            patches.add([v.index], min(max(0.78 + 0.5 * noise.noise(start / 21) + 0.4 * noise.noise(start / 6), 0.35), 1), "REPLACE")
+        system.vertex_group_length = patches.name
+    # As close together as they need to be to hide what they stand on; thicker where that would be too many.
+    many = area * dense
+    count = min(many, HAIRS)
+    p.type, p.name = "HAIR", "Hairs"
+    p.count = max(int(count / tuft), 1)
+    p.hair_step = p.render_step = p.display_step = 3
+    p.hair_length, p.length_random = long, 0.35
+    p.emit_from, p.distribution, p.use_emit_random, p.use_modifier_stack = "FACE", "RAND", True, False
+    p.child_type, p.child_percent, p.rendered_child_count = "INTERPOLATED", 1, tuft
+    p.roughness_1, p.roughness_1_size = 0.22 * long, 0.4
+    p.roughness_2, p.roughness_2_size = 0.12 * long, 1
+    p.roughness_endpoint = 0.35 * long
+    if long < 0.04:
+        p.kink, p.kink_amplitude, p.kink_frequency = "CURL", 0.12 * long, 2
+    if yarn:
+        p.clump_factor, p.clump_shape, p.roughness_2, p.roughness_endpoint = 0.85, 0.2, 0.3 * long, 0.5 * long
+    p.root_radius, p.tip_radius = 1, 0.3
+    p.radius_scale = thin * min((many / count) ** 0.5, 3)
+    if step["around"]:
+        # It lies down along the body.
+        p.normal_factor, p.object_align_factor = 0.5 * p.normal_factor, (0, 0, -0.35 * p.normal_factor)
+        p.hair_length = long
+        p.roughness_1, p.roughness_2, p.roughness_endpoint, p.clump_factor = 0.1 * long, 0.05 * long, 0.12 * long, 0.25
+    slots = Counter(f.material_index for f in faces)
+    p.material = slots.most_common(1)[0][0] + 1
 
 
 # ------------------------------------------------------------ steps: several shapes, one closed solid
@@ -1539,6 +3554,13 @@ def is_closed(me):
     return len(me.edges) > 0 and bool((numpy.bincount(uses, minlength=len(me.edges)) == 2).all())
 
 
+def outward(bm):
+    """Turns the faces so that they look out. Blender guesses that from the farthest face, which some outlines get wrong."""
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    if bm.calc_volume(signed=True) < 0 and all(len(e.link_faces) == 2 for e in bm.edges):
+        bmesh.ops.reverse_faces(bm, faces=bm.faces)
+
+
 def volume(me):
     bm = bmesh.new()
     bm.from_mesh(me)
@@ -1549,7 +3571,10 @@ def volume(me):
 
 def from_curve(spec):
     """Text and tubes as a closed mesh."""
-    ob = bpy.data.objects.new("bench", make_data({**spec, "solid": None}))
+    data = make_data({**spec, "solid": None})
+    if isinstance(data, bpy.types.Mesh):
+        return data
+    ob = bpy.data.objects.new("bench", data)
     bench().collection.objects.link(ob)
     me = bpy.data.meshes.new_from_object(ob.evaluated_get(evaluate()))
     curve = ob.data
@@ -1558,7 +3583,7 @@ def from_curve(spec):
     bm = bmesh.new()
     bm.from_mesh(me)
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    outward(bm)
     bm.to_mesh(me)
     bm.free()
     return me
@@ -1573,7 +3598,9 @@ def placed_mesh(spec, at, rot, scale, slot, slots):
         me.flip_normals()
     for _ in range(slots):
         me.materials.append(None)  # so that face slots survive being combined
-    me.polygons.foreach_set("material_index", [slot] * len(me.polygons))
+    index = numpy.empty(len(me.polygons), dtype=numpy.int32)
+    me.polygons.foreach_get("material_index", index)
+    me.polygons.foreach_set("material_index", index + slot)
     return me
 
 
@@ -1766,18 +3793,22 @@ def solid(spec):
     # Heights count from the surface it will stand on.
     lift = numpy.array([0, 0, -coords(part)[:, 2].min() if "on" in spec and not spec.get("lifted") else 0])
     home += lift
-    places = together(spec, part, home, lift)
+    groups = {}  # each copy of the parent has the same children
+    for c in spec["copies"]:
+        groups.setdefault(c["parent"], []).append(c)
+    copies = next(iter(groups.values()))
+    places = together(spec, copies, part, home, lift)
     if places is None:
         spec["first"] = coords(part)
         put_coords(part, coords(part) + home)
     else:
-        part = all_copies(spec, part, places)
+        part = all_copies(spec, copies, part, places)
         s["together"] = True
         home = places.mean(axis=0)
         s["home"] = home - lift
         spec["first"] = coords(part) - home
-        GONE.update(c["name"] for c in spec["copies"][1:])
-        spec["copies"] = [{**spec["copies"][0], "at": (s["home"] + s["moved"]).tolist(), "rot": [0, 0, 0], "scale": [1, 1, 1]}]
+        GONE.update(c["name"] for g in groups.values() for c in g[1:])
+        spec["copies"] = [{**g[0], "at": (s["home"] + s["moved"]).tolist(), "rot": [0, 0, 0], "scale": [1, 1, 1]} for g in groups.values()]
     middle = home
     if any(s["moved"]) and max(abs(home[:2])) < 1e-9 and not any(a for c in spec["copies"] for a in c["rot"][:2]):
         # What was built around 0 0 0 and then moved is placed by that point, and so are its copies.
@@ -1788,6 +3819,21 @@ def solid(spec):
     own = turn(s["rot"]) if spec["kind"] == "prism" else turn(s["rot"]) @ numpy.array(lying(spec["data"]))
     part = run_steps(spec, part, home, slots, own)
     put_coords(part, coords(part) - middle)
+    way, much = turn(s["rot"]), s["scale"][0]
+    hairy = any(st["op"] == "pile" for st in s["steps"])  # they stand on what looks up in the mesh
+    if not s.get("holds") or much <= 0 or max(s["scale"]) - min(s["scale"]) > 1e-9 or hairy or "soft" in spec:
+        much = 1
+    even = all(max(c["scale"]) - min(c["scale"]) < 1e-9 for c in spec["copies"])
+    if (any(s["rot"]) or much != 1) and even and not s.get("together") and not (hairy and any(s["rot"][:2])):
+        # Not only its mesh is turned, but the object: so its children turn with it, and the grain of its wood. They are
+        # larger or smaller with it, too.
+        put_coords(part, coords(part) @ way / much)
+        spec["first"] = spec["first"] @ way / much
+        if "soft" in spec:
+            spec["soft"] = spec["soft"][0], way.T @ spec["soft"][1]
+        for c in spec["copies"]:
+            c["rot"], c["scale"] = angles(turn(c["rot"]) @ way), [v * much for v in c["scale"]]
+        s["much"] = much
     index = numpy.empty(len(part.polygons), dtype=numpy.int32)
     part.polygons.foreach_get("material_index", index)
     part.materials.clear()
@@ -1804,10 +3850,10 @@ def solid(spec):
     return part
 
 
-def together(spec, first, home, lift):
+def together(spec, copies, first, home, lift):
     """Where the copies of the first shape are, if the steps are about all of them: a seat added across two supports
     makes one solid, not two supports with a seat each. None if the steps are about each copy."""
-    s, copies = spec["solid"], spec["copies"]
+    s = spec["solid"]
     steps = [st for st in s["steps"] if "copies" in st]
     if len(copies) < 2 or s["turned"] or not any(any(st["given"]) for st in steps):
         return None
@@ -1840,10 +3886,10 @@ def together(spec, first, home, lift):
     return None
 
 
-def all_copies(spec, first, places):
+def all_copies(spec, copies, first, places):
     """The copies of the first shape as one mesh, in the coordinates of the text."""
     shapes = []
-    for c, at in zip(spec["copies"], places):
+    for c, at in zip(copies, places):
         me = first.copy()
         put_coords(me, coords(first) * c["scale"] @ turn(c["rot"]).T + at)
         if numpy.prod(c["scale"]) < 0:
@@ -1862,21 +3908,52 @@ def step_place(st, c, home):
     return numpy.array([a if g else a + h for a, g, h in zip(c["at"], st["given"], home)])
 
 
+def around(steps, home, own):
+    """The steps as if they were written around the middle of the first shape, before that was turned and placed."""
+    if any(st.get("on") is not None for st in steps):
+        return None
+    moved = []
+    for st in steps:
+        st = dict(st)
+        if "copies" in st:
+            st["copies"] = [{**c, "at": list(home + own @ numpy.array([a if g else 0.0 for a, g in zip(c["at"], st["given"])])),
+                             "rot": list(Matrix((own @ turn(c["rot"])).tolist()).to_euler())} for c in st["copies"]]
+            st["given"] = [True] * 3
+        moved.append(st)
+    return moved
+
+
 def run_steps(spec, part, home, slots, own):
     """Adds to a shape and cuts it, in the coordinates of the text. `own` is how the first shape is turned."""
     steps = spec["solid"]["steps"]
     before, width = None, 0  # the part as it was before the bevels right before a shell
     here = box(coords(part))[None]
-    if home.any() and misses(here, steps, home * 0, home):
-        # Written from the middle of the first shape instead of in the same coordinates, sideways or also in height.
+    now = misses(here, steps, home * 0, home) if home.any() else 0
+    if now:
+        # Written from the middle of the first shape instead of in the same coordinates, sideways or also in height. An
+        # outline has points of its own around that, and so have its steps: with them they also turn.
         beside = home * (1, 1, 0)
-        for shift, buried, what in ((beside, True, "X and Y of the steps"), (home, False, "the steps"), (beside, False, "X and Y of the steps")):
-            if shift.any() and not misses(here, steps, shift, home, buried):
+        ways = [(beside, True, "X and Y of the steps"), (home, False, "the steps"), (beside, False, "X and Y of the steps")]
+        within = around(steps, home, own)
+        if within and (spec["kind"] in ("lathe", "prism") or not numpy.allclose(own, numpy.eye(3))):
+            ways.insert(0 if spec["kind"] in ("lathe", "prism") else 1, (None, False, "the steps"))
+        found = []
+        for shift, buried, what in ways:
+            if shift is None or shift.any():
+                found.append((misses(here, within if shift is None else steps, home * 0 if shift is None else shift, home, buried), len(found), shift, what))
+        # One of many may be a mistake of its own, which is said where it is made.
+        many = sum("copies" in st for st in steps)
+        best = min(found, key=lambda f: (round(f[0], 6), f[1]), default=None)
+        if best and best[0] < now - 1e-6 and 4 * best[0] <= many + 1e-6:
+            _, _, shift, what = best
+            if shift is None:
+                spec["solid"]["steps"] = steps = within
+            else:
                 for st in steps:
                     for c in st.get("copies", []):
                         c["at"] = [a + h if g else a for a, g, h in zip(c["at"], st["given"], shift)]
-                note(spec, what + " were read from the center of the first shape")
-                break
+            if shift is not None or spec["kind"] not in ("lathe", "prism"):  # for an outline the page says so
+                note(spec, what + " were read from the center of the first shape" + (", and turn with it" if shift is None and not numpy.allclose(own, numpy.eye(3)) else ""))
     for st in steps:
         op = st["op"]
         if op in ("add", "cut", "keep", "hole"):
@@ -1885,10 +3962,12 @@ def run_steps(spec, part, home, slots, own):
             if op in ("cut", "hole"):
                 reach = [(me, box(coords(me))) for me in shapes]
                 shapes = [me for me, there in reach if not apart(here, there)]
-                for me, there in reach:
-                    if apart(here, there):
-                        note(spec, "the %s at %s is outside the part, which spans %s" % (op, span(there), span(here)))
-                        bpy.data.meshes.remove(me)
+                outside = [(me, there) for me, there in reach if apart(here, there)]
+                for me, there in outside:
+                    bpy.data.meshes.remove(me)
+                if outside:
+                    also = ", and so are %d more of its copies" % (len(outside) - 1) if len(outside) > 1 else ""
+                    note(spec, "the %s at %s is outside the part, which spans %s%s" % (op, span(outside[0][1]), span(here), also))
             if op == "keep" and len(shapes) > 1:
                 whole = shapes[0]
                 for me in shapes[1:]:
@@ -1911,9 +3990,20 @@ def run_steps(spec, part, home, slots, own):
             plain = spec["kind"] == "lathe" and st is steps[0] and not spec["solid"].get("together")
             part = shell(part, st, before, width, own, plain and (lambda step: turned_inside(spec, step, own, home, slots)))
         elif op == "noise":
-            part = bumps(part, st, home)
+            first = next(iter(spec.get("mats") or [None]), None)
+            clear = first is not None and clear_through(bpy.data.materials.get(first["name"]))
+            part = bumps(part, st, home, spec.get("smooth") is not False, 1 if clear else 3)
         elif op == "puff":
-            part = puff(part, st["height"])
+            soft = st["height"] > 0 and spec["kind"] == "cube" and all(s["op"] == "bevel" for s in steps[:steps.index(st)]) and like_cloth(spec)
+            part = upholstered(spec, part, home, own, width, st["height"]) if soft else puff(part, st["height"])
+            if soft:
+                before, width = None, 0
+        elif op == "melt":
+            part = melted(part, st["radius"])
+        elif op == "flute":
+            flute(part, st, home, own)
+        elif op == "wrap":
+            part = wrapped(part, st["radius"])
         elif op == "mirror":
             other = part.copy()
             co = coords(other)
@@ -1935,17 +4025,18 @@ def touching(b, boxes, gap=1e-5):
 
 
 def misses(grown, steps, shift, home, buried=False):
-    """How many shapes of the steps don't touch what is there before them, if all are moved by `shift`.
+    """How many steps don't touch what is there before them, if all are moved by `shift`: one of two copies is half a step.
     With `buried` also those that would add nothing, because they are inside of it."""
     count = 0
     for st in steps:
         for c in st.get("copies", []):
+            share = 1 / len(st["copies"])
             at = step_place(st, c, home) + shift * numpy.array(st["given"])
             b = rough_box(st, at, c)
             if not touching(b, grown).any():
-                count += 1
+                count += share
             elif st["op"] == "add":
-                count += buried and bool(((grown[:, 0] <= b[0]) & (b[1] <= grown[:, 1])).all(axis=1).any())
+                count += share * (buried and bool(((grown[:, 0] <= b[0]) & (b[1] <= grown[:, 1])).all(axis=1).any()))
                 grown = numpy.concatenate([grown, b[None]])
     return count
 
@@ -1977,17 +4068,19 @@ def bevel(me, step, own):
     near = 1e-4 * float((hi - lo).max())
     sharp = [e for e in bm.edges if len(e.link_faces) == 2 and e.calc_face_angle_signed(0) > math.radians(30)]
 
-    def found(which, to):
+    def found(which, to, near):
         way = Vector(to @ (SIDES[which] if which in SIDES else numpy.eye(3)["xyz".index(which)]))
         if which not in SIDES:
             return [e for e in sharp if abs((e.verts[1].co - e.verts[0].co).normalized().dot(way)) > 0.9999]
         far = max(v.co.dot(way) for v in bm.verts)
         return [e for e in sharp if all(far - v.co.dot(way) < near for v in e.verts)]
 
-    # The sides are those of the world, or else those of the shape itself, if it is turned.
+    # The sides are those of the world, or else those of the shape itself, if it is turned. A round rim may be a little
+    # higher than the edge inside it.
     edges = set(sharp if not step["edges"] else [])
     for which in step["edges"]:
-        edges.update(found(which, numpy.eye(3)) or found(which, own))
+        tries = (found(which, to, by) for by in (near, step["width"]) for to in (numpy.eye(3), own))
+        edges.update(next(filter(None, tries), []))
     edges = [e for e in sharp if e in edges]
     if not edges:
         bm.free()
@@ -2013,6 +4106,8 @@ def finer(bm, cell):
     for f in [f for f in bm.faces if len(f.verts) > 4]:
         if not filled(bm, f, cell * 0.8):
             bmesh.ops.triangulate(bm, faces=[f])
+    bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context="EDGES")
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
 
 
 def filled(bm, f, gap):
@@ -2046,7 +4141,12 @@ def filled(bm, f, gap):
     index, smooth = f.material_index, f.smooth
     bm.faces.remove(f)
     for t in tris:
-        new = bm.faces.new([verts[of[i][0]] for i in t])
+        corners = [verts[of[i][0]] for i in t]
+        there = bm.faces.get(corners)
+        if there:  # an ear folded back flat: neither of the two is needed
+            bm.faces.remove(there)
+            continue
+        new = bm.faces.new(corners)
         new.material_index, new.smooth, new.normal = index, smooth, u.cross(v)
         for layer, to in maps:
             for l, i in zip(new.loops, t):
@@ -2055,15 +4155,83 @@ def filled(bm, f, gap):
     return True
 
 
-def bumps(me, step, home):
-    """Moves the surface out by 0 to `height`, in bumps about `size` wide: hills from a plane, a rock from a ball."""
+def flute(me, step, home, own):
+    """Grooves side by side around a round shape, as a round wheel cuts them into glass or stone: hollow, with narrow lands
+    between them and arches at their ends. Ribs if the depth is negative."""
+    n, depth = step["count"], step["depth"]
+    put_coords(me, (coords(me) - home) @ own)  # with the axis along Z
+    co = coords(me)
+    near = 1e-6 * max(1.0, float(abs(co).max()))
+    to_wall = numpy.hypot(co[:, 0], co[:, 1]).max()
+    if abs(depth) >= to_wall:
+        raise Fail("the grooves are deeper than the shape, which is %s from the axis to the outside" % short(to_wall))
+    far = numpy.hypot(co[:, 0], co[:, 1]) > to_wall / 2
+    around = len(numpy.unique(numpy.round(numpy.arctan2(co[far, 1], co[far, 0]), 4)))
+    if around < 4 * n:
+        raise Fail("%d grooves need a round shape with at least %d sides; this one has %d" % (n, 4 * n, around))
+    low, high = co[:, 2].min(), co[:, 2].max()
+    ends = [None if step[k] is None else step[k] - home[2] for k in ("from", "to")]
+    a, b = (low if ends[0] is None else ends[0]), (high if ends[1] is None else ends[1])
+    if a >= b or a >= high or b <= low:
+        raise Fail("no part of the shape is between %s and %s" % (short(a + home[2]), short(b + home[2])))
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    # The wall needs more rows of points where they end, and a few behind that, or all of the smooth wall there would
+    # look bent.
+    arch, rows = min(1.3 * math.pi * to_wall / n, (b - a) / 2.2), 14
+    steps = [-0.3 * arch, -0.14 * arch, -0.05 * arch] + [arch * (1 - math.cos(math.pi / 2 * i / rows)) for i in range(rows + 1)]
+    cuts = []
+    if ends[0] is not None and a > low:
+        cuts += [a + s for s in steps]
+    if ends[1] is not None and b < high:
+        cuts += [b - s for s in steps]
+    for z in cuts:
+        bmesh.ops.bisect_plane(bm, geom=[*bm.verts, *bm.edges, *bm.faces], dist=near, plane_co=(0, 0, z), plane_no=(0, 0, 1))
+    bm.normal_update()
+    to = {}
+    for v in bm.verts:
+        r = math.hypot(v.co.x, v.co.y)
+        if r < 1e-9 or not a - 0.31 * arch <= v.co.z <= b + 0.31 * arch:
+            continue
+        out = Vector((v.co.x / r, v.co.y / r, 0))
+        if not any(f.normal.dot(out) > 0.4 for f in v.link_faces):
+            continue
+        u = 2 * ((math.atan2(v.co.y, v.co.x) * n / math.tau) % 1) - 1
+        level = 1 - 1.09 * u * u
+        for end, way in ((ends[0], v.co.z - a), (ends[1], b - v.co.z)):
+            if end is not None:
+                level -= max(1 - way / arch, 0) ** 2
+        level = 0.035 * math.log1p(math.exp(level / 0.035))  # no sharp edge where a groove begins
+        to[v] = v.co - out * min(depth * level, 0.95 * r)
+    if not to:
+        bm.free()
+        raise Fail("flute found no round wall")
+    for v, p in to.items():
+        v.co = p
+    bm.to_mesh(me)
+    bm.free()
+    put_coords(me, coords(me) @ own.T + home)
+
+
+def bumps(me, step, home, smooth=True, detail=3):
+    """Moves the surface out by 0 to `height`, in bumps about `size` wide: hills from a plane, a rock from a ball, with
+    edges if it is `flat`. Less `detail` leaves out the small ones, as on melting ice."""
     bm = bmesh.new()
     bm.from_mesh(me)
     bm.normal_update()
     b = box(coords(me))
     large, whole = float((b[1] - b[0]).max()), is_closed(me)
     wide = step["size"] or large / (2 if whole else 3)
-    finer(bm, max(wide * (0.65 if whole else 0.125), large / 200))
+    finer(bm, max(wide * (0.65 if whole and not smooth else 0.2 if whole else 0.125), large / 200))
+    if whole and smooth and not step["side"]:
+        # The sides of a bevel would still show.
+        for _ in range(3):
+            bmesh.ops.smooth_vert(bm, verts=bm.verts, factor=0.5, use_axis_x=True, use_axis_y=True, use_axis_z=True)
+        # That makes it smaller, a thin one the most.
+        now = box(numpy.array([v.co for v in bm.verts]))
+        size = (b[1] - b[0]) / numpy.maximum(now[1] - now[0], 1e-9)
+        for v in bm.verts:
+            v.co = Vector((numpy.array(v.co) - now[0]) * size + b[0])
     bm.normal_update()
     verts, way = list(bm.verts), None
     if step["side"]:
@@ -2073,7 +4241,7 @@ def bumps(me, step, home):
             bm.free()
             raise Fail("noise found no %s" % step["side"])
     middle, start = Vector(home), Vector(step["from"])
-    level = numpy.array([noise.fractal((v.co - middle) / wide + start, 1, 2, 3) for v in verts])
+    level = numpy.array([noise.fractal((v.co - middle) / wide + start, 1, 2, detail) for v in verts])
     level = (level - level.min()) / max(level.max() - level.min(), 1e-9)
     if step["clear"] is not None:
         far = numpy.array([(v.co - middle).length for v in verts])
@@ -2090,6 +4258,113 @@ def bumps(me, step, home):
     bm.free()
     put_coords(me, coords(me))
     return me
+
+
+def unlike(made):
+    """No two cushions lie in the same folds: copies get the mesh turned around or mirrored."""
+    ways = {}
+    for spec, c, ob in made:
+        if "soft" not in spec or ob.type != "MESH":
+            continue
+        flat, own = spec["soft"]
+        k = ways.setdefault(spec["name"], [0, {0: ob.data}])
+        way, k[0] = k[0] % 4, k[0] + 1
+        if way not in k[1]:
+            me, sign = k[1][0].copy(), numpy.ones(3)
+            sign[[i for i in range(3) if i != flat]] = ((1, 1), (-1, -1), (-1, 1), (1, -1))[way]
+            local = coords(me) @ own
+            middle = box(local).mean(axis=0)
+            put_coords(me, ((local - middle) * sign + middle) @ own.T)
+            if way > 1:
+                me.flip_normals()
+            k[1][way] = me
+        ob.data = k[1][way]
+
+
+def like_cloth(spec):
+    """Whether the first material is cloth or leather, or at least as dull."""
+    first = next(iter(spec.get("mats") or [None]), None)
+    mat = first and bpy.data.materials.get(first["name"])
+    for n in mat.node_tree.nodes if mat and mat.node_tree else ():
+        if n.type == "BSDF_PRINCIPLED":
+            value = {k: n.inputs[k].default_value for k in ("Roughness", "Metallic", "Transmission Weight", "Emission Strength", "Sheen Weight") if k in n.inputs}
+            return value.get("Sheen Weight", 0) > 0 or value["Roughness"] >= 0.7 and not any(value.get(k) for k in ("Metallic", "Transmission Weight", "Emission Strength"))
+    return False
+
+
+def upholstered(spec, part, home, own, width, height):
+    """A box as the cushion of a sofa."""
+    local = (coords(part) - home) @ own
+    b = box(local)
+    rnd = numpy.random.default_rng(sum(map(ord, spec["name"]))).random
+    size = [*(b[1] - b[0])]
+    points, faces = cushion(size, width, height, rnd)
+    spec["soft"] = min(range(3), key=lambda i: size[i]), own  # for copies, which shall not look the same
+    slot = part.polygons[0].material_index if len(part.polygons) else 0
+    me = bpy.data.meshes.new(part.name)
+    me.from_pydata(((points + b.mean(axis=0)) @ own.T + home).tolist(), [], faces)
+    me.polygons.foreach_set("material_index", [slot] * len(me.polygons))
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    flat_uv(me)
+    bpy.data.meshes.remove(part)
+    return me
+
+
+def melted(me, r):
+    """All parts flow into each other like clay: the corners between them get the radius `r`, their edges lose their
+    sharpness."""
+    import openvdb
+
+    if not is_closed(me):
+        raise Fail("melt needs a closed shape, and this one has an open side")
+    size = box(coords(me))
+    least = math.sqrt(sum(f.area for f in me.polygons) / 150000)
+    cell = max(min(r / 3, float((size[1] - size[0]).max()) / 120), least)
+    if cell > r / 1.5:
+        raise Fail("melt %g is too fine for a shape of this size; from %.2g on it works" % (r, 1.6 * cell))
+    me.calc_loop_triangles()
+    tri = numpy.empty(len(me.loop_triangles) * 3, dtype=numpy.int32)
+    me.loop_triangles.foreach_get("vertices", tri)
+    co, quad = (coords(me) / cell).astype(numpy.float32), numpy.empty((0, 4), dtype=numpy.uint32)
+    tri = tri.reshape(-1, 3).astype(numpy.uint32)
+    # Out until what is near each other touches, and back.
+    for by in r / cell, -r / cell, 0:
+        wide = abs(by) + 4
+        space = openvdb.FloatGrid.createLevelSetFromPolygons(co, tri, quad, openvdb.createLinearTransform(1.0), wide)
+        if by == 0:
+            # Blurred, so that the edges don't show the steps of the cells.
+            low, high = space.evalActiveVoxelBoundingBox()
+            low = [v - 3 for v in low]
+            far = numpy.empty([h - l + 4 for l, h in zip(low, high)], dtype=numpy.float32)
+            space.copyToArray(far, ijk=low)
+            for a in (numpy.moveaxis(far, i, 0) for i in range(3)):
+                a[2:-2] = (a[:-4] + a[4:] + 4 * (a[1:-3] + a[3:-1]) + 6 * a[2:-2]) / 16
+            space = openvdb.FloatGrid(wide)
+            space.copyFromArray(far, ijk=low)
+        co, tri, quad = space.convertToPolygons(isovalue=by, adaptivity=0)
+        if not len(co):
+            raise Fail("melt %g leaves nothing of this shape, so thin is it" % r)
+    new = bpy.data.meshes.new("melted")
+    new.from_pydata(co.tolist(), [], tri.tolist() + quad.tolist())
+    ends = numpy.empty(len(new.edges) * 2, dtype=numpy.int32)
+    new.edges.foreach_get("vertices", ends)
+    a, b = numpy.concatenate([ends.reshape(-1, 2), ends.reshape(-1, 2)[:, ::-1]]).T
+    co, many = co.astype(numpy.float64), numpy.bincount(a, minlength=len(co))[:, None]
+    for _ in range(3):
+        co += 0.5 * (numpy.stack([numpy.bincount(a, co[b, i], len(co)) for i in range(3)], axis=1) / many - co)
+    # As large as before.
+    now = box(co)
+    put_coords(new, (co - now[0]) / numpy.maximum(now[1] - now[0], 1e-9) * (size[1] - size[0]) + size[0])
+    if volume(new) < 0:
+        new.flip_normals()
+    for m in me.materials:
+        new.materials.append(m)
+    if len({f.material_index for f in me.polygons}) > 1:
+        old = BVHTree.FromPolygons([v.co for v in me.vertices], [tuple(f.vertices) for f in me.polygons])
+        of = [f.material_index for f in me.polygons]
+        new.polygons.foreach_set("material_index", [of[old.find_nearest(f.center)[2]] for f in new.polygons])
+    bpy.data.meshes.remove(me)
+    return new
 
 
 def puff(me, height):
@@ -2190,13 +4465,17 @@ def shell(me, steps, before, width, own, outline=None):
     insides = []
     for side in steps["open"] or [None]:
         step = {**steps, "open": side}
-        inside = shrunk(me, step, width, own)
-        if inside is None and before is not None and width < 1.5 * step["wall"]:
-            # Behind a small bevel the wall has a plain corner.
-            inside = shrunk(before, step, 0, own)
+        inside = why = None
+        try:
+            inside = shrunk(me, step, width, own)
+            if inside is None and before is not None and width < 1.5 * step["wall"]:
+                # Behind a small bevel the wall has a plain corner.
+                inside = shrunk(before, step, 0, own)
+        except Fail as e:
+            why = e
         found = [inside] if inside else outline(step) if outline else []
         if not found:
-            raise Fail("can't hollow this shape with a wall of %s; try a thinner one, or shell before bevel, or cut the inside out" % short(step["wall"]))
+            raise why or Fail("can't hollow this shape with a wall of %s; try a thinner one, or shell before bevel and flute, or cut the inside out" % ("%g" % step["wall"]))
         insides += found
     for inside in insides:
         me = combine(me, inside, "DIFFERENCE")
@@ -2206,7 +4485,8 @@ def shell(me, steps, before, width, own, outline=None):
 def turned_inside(spec, step, own, home, slots):
     """The space inside the walls of a lathe shape, from its outline, where details may be finer than the wall."""
     d, s = spec["data"], spec["solid"]
-    if d.get("size") or not numpy.allclose(s["scale"], 1):
+    much = s["scale"][0]
+    if d.get("size") or much <= 0 or not numpy.allclose(s["scale"], much):
         return []
     way = 0
     if step["open"]:
@@ -2223,7 +4503,7 @@ def turned_inside(spec, step, own, home, slots):
     points = numpy.array([p for i, p in enumerate(points) if p != points[i - 1]], dtype=numpy.float64)
     size = numpy.ptp(points, axis=0).max()
     points /= size
-    wall, floor = step["wall"] / size, (step["floor"] or step["wall"]) / size
+    wall, floor = step["wall"] / much / size, (step["floor"] or step["wall"]) / much / size
     after = numpy.roll(points, -1, axis=0)
     if (points[:, 0] * after[:, 1] - after[:, 0] * points[:, 1]).sum() < 0:
         points = points[::-1]
@@ -2233,7 +4513,12 @@ def turned_inside(spec, step, own, home, slots):
     out = numpy.stack([along[:, 1], -along[:, 0]], axis=1)
     axis = (points[:, 0] < 1e-7) & (after[:, 0] < 1e-7)
     end = (points[:, 1] * way).max() if way else 0
-    opened = (out[:, 1] * way > 0.9) & (points[:, 1] * way > end - 1e-4) & (after[:, 1] * way > end - 1e-4) & (way != 0)
+    flat, middle = out[:, 1] * way > 0.9, (points[:, 0] < 1e-7) | (after[:, 0] < 1e-7)
+    within = flat & middle & (points[:, 1] * way > end - wall)
+    if within.any():
+        # A round rim may be a little higher than the flat side inside it.
+        end = (points[within, 1] * way).max()
+    opened = flat & (abs(points[:, 1] * way - end) < 1e-4) & (abs(after[:, 1] * way - end) < 1e-4) & (way != 0)
     if way and not opened.any():
         return []
     walls = numpy.where(out[:, 1] < -0.9, floor, wall)
@@ -2249,6 +4534,11 @@ def turned_inside(spec, step, own, home, slots):
             lines.append((n + len(places) - 1, n))
 
     line(*points, closed=True)
+    # A thick floor is as high everywhere, also above a rounded foot.
+    base, under = -math.inf, solid & (out[:, 1] < -0.9)
+    if floor > wall and under.any():
+        base = points[under, 1].min() + floor
+        line((0, base), (1.1 * points[:, 0].max(), base))
     ways = []
     for i in range(len(points)):
         a, b, t, o, w = points[i], after[i], along[i], out[i], walls[i]
@@ -2281,7 +4571,7 @@ def turned_inside(spec, step, own, home, slots):
     beside = (by > 0) & (by < far)
     to -= numpy.clip(by, 0, far)[..., None] * t
     # The circles around corners are drawn with 32 sides.
-    room &= (numpy.linalg.norm(to, axis=2) > numpy.where(beside, 0.9999, 0.995) * walls[solid]).all(axis=1)
+    room &= (numpy.linalg.norm(to, axis=2) > numpy.where(beside, 0.9999, 0.995) * walls[solid]).all(axis=1) & (middle[:, 1] > base)
     then = {}
     for f in faces[room]:
         for a, b in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0])):
@@ -2289,7 +4579,7 @@ def turned_inside(spec, step, own, home, slots):
                 then[b].remove(a)
             else:
                 then.setdefault(a, []).append(b)
-    insides = []
+    insides, through = [], not way
     while any(then.values()):
         loop = [next(k for k, v in then.items() if v)]
         while then.get(loop[-1]):
@@ -2303,13 +4593,15 @@ def turned_inside(spec, step, own, home, slots):
                 break
             p = p[[i for i in range(len(p)) if bend[i] or i and not bend[i - 1]]] if not bend.any() else p[bend]
         q = numpy.roll(p, -1, axis=0)
-        if len(p) < 3 or abs((p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]).sum()) < 0.02 * wall * wall:
+        deep = not way or (p[:, 1] * way).min() < end - 1e-5
+        if len(p) < 3 or not deep or abs((p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]).sum()) < 0.02 * wall * wall:
             continue
+        through = through or (p[:, 1] * way).max() > end + 1e-5
         on = numpy.flatnonzero((p[:, 0] == 0) & (q[:, 0] == 0))
         p = numpy.roll(p, -int(on[0]) - 1, axis=0) if len(on) else numpy.concatenate([p, p[:1]])
         data = {**d, "points": (p * size).tolist(), "sides": d.get("sides") or [round_sides("lathe", d)]}
         insides.append(placed_mesh({**spec, "data": data}, home, s["rot"], s["scale"], 0, slots))
-    return insides
+    return insides if through else []
 
 
 def shrunk(me, step, width, own):
@@ -2383,12 +4675,12 @@ def shrunk(me, step, width, own):
             bm.free()
             raise Fail("a wall of %s leaves no room inside" % short(wall))
     bm.free()
-    if inside is not None:
+    if inside:
         inside.polygons.foreach_set("material_index", [0] * len(inside.polygons))
         if not is_closed(inside):
             bpy.data.meshes.remove(inside)
             inside = None
-    return inside
+    return inside or None
 
 
 def way_out(bm, opened, edges, out, far, wall, floor):
@@ -2424,7 +4716,7 @@ def way_out(bm, opened, edges, out, far, wall, floor):
     hole.free()
     put_coords(me, coords(me))
     if not is_closed(me) or volume(me) <= 0 or pierced(me):
-        raise Fail("a wall of %s leaves no opening" % short(wall))
+        raise Fail("a wall of %g leaves no opening" % wall)
     return me
 
 
@@ -2441,15 +4733,26 @@ def pierced(me):
 
 
 def between(planes, b):
-    """The closed shape inside all planes, or None if there is no room."""
-    # Planes and points trade places: around a point inside, the corners of the shape are the faces
-    # of the hull of the points n / distance.
+    """The closed shape inside all planes, None if there is no room, or False if it can't be found."""
     middle = deepest(planes, b)
     if middle is None:
         return None
+    n, d = numpy.array([p[0] for p in planes]), numpy.array([p[1] for p in planes])
+    # Where many planes meet in one corner the hull may go wrong. Hardly moved, they don't quite meet.
+    for nudge in 0, 2e-7, 5e-7, 1e-6, 2e-6, 4e-6:
+        me = space_between(n, d - nudge * numpy.random.default_rng(len(d)).random(len(d)), middle, d)
+        if me:
+            return me
+    return False
+
+
+def space_between(n, d, middle, goal):
+    """The shape inside the planes n, d. None if it isn't what the planes n, goal leave."""
+    # Planes and points trade places: around a point inside, the corners of the shape are the faces
+    # of the hull of the points n / distance.
     bm = bmesh.new()
-    for n, d in planes:
-        bm.verts.new(n / (d - n @ middle))
+    for way, far in zip(n, d):
+        bm.verts.new(way / (far - way @ middle))
     hull = bmesh.ops.convex_hull(bm, input=bm.verts)
     corners = []
     for f in hull["geom"]:
@@ -2464,8 +4767,16 @@ def between(planes, b):
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
     bmesh.ops.convex_hull(bm, input=bm.verts)
     bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+    # Right if no corner is outside of a plane and every face lies on one.
+    bm.verts.index_update()
+    to = numpy.array([v.co for v in bm.verts], dtype=numpy.float64).reshape(-1, 3) @ n.T - goal
+    near = 2e-5 + 2e-6 * float(abs(goal).max())
+    astray = sum(f.calc_area() for f in bm.faces if not (abs(to[[v.index for v in f.verts]]) < near).all(axis=0).any())
+    if not len(bm.faces) or to.max() > near or astray > 1e-4 * sum(f.calc_area() for f in bm.faces):
+        bm.free()
+        return None
     bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(0.05), verts=bm.verts, edges=bm.edges)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    outward(bm)
     me = bpy.data.meshes.new("inside")
     bm.to_mesh(me)
     bm.free()
@@ -2555,10 +4866,20 @@ def surface(ob, target, deps):
         if t.type == "MESH":
             # Straight down onto the surface, so it works on terrain too.
             inv = t.matrix_world.inverted()
-            start = Vector((ob.matrix_world.translation.x, ob.matrix_world.translation.y, top + 1))
-            hit, co, _, _ = ev.ray_cast(inv @ start, (inv.to_3x3() @ Vector((0, 0, -1))).normalized())
-            if hit:
-                top = (t.matrix_world @ co).z
+            (x, y, _), down = ob.matrix_world.translation, (inv.to_3x3() @ Vector((0, 0, -1))).normalized()
+
+            def below(dx, dy):
+                hit, co, _, _ = ev.ray_cast(inv @ Vector((x + dx, y + dy, top + 1)), down)
+                return (t.matrix_world @ co).z if hit else None
+
+            here = below(0, 0)
+            for d in 0.003, 0.01, 0.03:
+                # It stands across the gap between two boards, not in it.
+                for dx, dy in (d, 0), (0, d), (d, d), (d, -d):
+                    two = below(dx, dy), below(-dx, -dy)
+                    if None not in two and (here is None or min(two) > here + 5e-4):
+                        here = min(two)
+            top = top if here is None else here
         return top
 
 
@@ -2669,12 +4990,18 @@ def common(ob, spec, old=False):
 def build_objects(scene, specs, colls):
     made = []
     datas = {}
+    parents = {c["parent"] for s in specs for c in s["copies"]}
+    for s in specs:
+        if s.get("solid"):
+            s["solid"]["holds"] = any(c["name"] in parents for c in s["copies"])
 
-    def add(spec, get_data, src=None, like=False):
+    def add(spec, get_data, src=None, like=False, much=1):
         parent = bpy.data.objects.get(spec["copies"][0]["parent"] or "") if spec["copies"] else None
         # In a file, a copy goes where the original is, and a child where its parent is.
         near = next((ob.users_collection[0] for ob in (src, parent) if EDIT and ob and ob.users_collection), scene.collection)
         coll = near if spec["collection"] is None else colls[spec["collection"]]
+        # A wall in a file is often a stretched cube; what hangs on it is not stretched.
+        spec["stretched"] = EDIT and parent is not None and parent.type == "MESH" and not any(ob == parent for _, _, ob in made)
         data = get_data()
         if spec.get("level") and not (like and (src.parent.name if src.parent else None) != spec["copies"][0]["parent"]):
             for c in spec["copies"]:
@@ -2691,7 +5018,7 @@ def build_objects(scene, specs, colls):
             # A copy is turned and scaled like the original, unless the line says how.
             turned, scaled = spec.get("wrote", (True, True)) if src else (True, True)
             ob.rotation_euler = [math.radians(a) for a in c["rot"]] if turned else src.rotation_euler
-            ob.scale = c["scale"] if scaled else src.scale
+            ob.scale = [v * much for v in c["scale"]] if scaled else src.scale
             made.append((spec, c, ob))
 
     for spec in (s for s in specs if s["kind"] != "copy"):
@@ -2702,15 +5029,15 @@ def build_objects(scene, specs, colls):
             src = bpy.data.objects.get(spec["data"]["of"])
             if src is None:
                 raise Fail("can't copy '%s'; it is a copy itself or failed to build" % spec["data"]["of"])
-            add(spec, lambda: src.data, src, not any(ob == src for _, _, ob in made))
+            of = next((s for s, _, ob in made if ob == src), None)
+            add(spec, lambda: src.data, src, of is None, ((of or {}).get("solid") or {}).get("much", 1))
 
     first, own = {}, {}
     for spec, c, ob in made:
         first.setdefault(spec["name"], (spec, ob))
         if c["parent"]:
             ob.parent = bpy.data.objects.get(c["parent"])
-            if EDIT and ob.parent.type == "MESH" and c["parent"] not in {o.name for _, _, o in made}:
-                # A wall in a file is often a stretched cube; what hangs on it is not stretched.
+            if spec["stretched"]:
                 ob.matrix_parent_inverse = Matrix.Diagonal([1 / s if s else 1 for s in ob.parent.scale]).to_4x4()
     for spec, c, ob in made:
         with at_line(spec["line"]):
@@ -2746,6 +5073,10 @@ def build_objects(scene, specs, colls):
             for m in src.get("mods", []) if src is not spec else []:
                 add_modifier(ob, m)
             common(ob, spec)
+            for st in (src.get("solid") or {}).get("steps", []):
+                if st["op"] == "pile":
+                    grow_hairs(ob, st)
+    unlike(made)
     return made
 
 
@@ -2775,6 +5106,8 @@ def set_empty(ob, d):
 # ------------------------------------------------------------ changes to a file
 
 EDIT = False  # whether the text changes a file
+OPEN = False  # whether it goes into a scene that is open in Blender
+FINE = False  # whether it is for Cycles, where the corners of round shapes would show in glass and metal
 REPLACED = {}  # objects that are deleted once the new ones with their names are there
 LOST = {}  # whether the camera of the scene was deleted
 
@@ -2935,7 +5268,7 @@ def carve(ob, spec, targets, copied):
     if me.name in copied.setdefault("carved", set()):
         return  # another object with this mesh had its steps already
     copied["carved"].add(me.name)
-    if not is_closed(me) and any(st["op"] != "noise" for st in spec["solid"]["steps"]):
+    if not is_closed(me) and any(st["op"] not in ("noise", "pile") for st in spec["solid"]["steps"]):
         note(spec, "'%s' is not a closed shape, so look at the result" % ob.name)
     first = max(len(me.materials), 1)
     for st in spec["solid"]["steps"]:
@@ -2960,6 +5293,9 @@ def carve(ob, spec, targets, copied):
             me.materials.append(None)
         me.materials.append(material(m))
         first += 1
+    for st in spec["solid"]["steps"]:
+        if st["op"] == "pile":
+            grow_hairs(ob, st)
 
 
 def change(ob, spec, place, colls, targets, copied):
@@ -3012,6 +5348,8 @@ def change(ob, spec, place, colls, targets, copied):
     take_off(ob.constraints, spec.get("no_constraints", []), bpy.types.Constraint, CON_TYPES, "constraint", spec["by_pattern"])
     common(ob, spec, True)
     if spec.get("visible"):
+        if not ob.visible_camera and ob.type != "LIGHT":  # lamps are unseen from the start
+            ob.visible_camera = ob.visible_shadow = True
         ob.hide_render = ob.hide_viewport = False
         ob.hide_set(False)
     if spec["collection"] is not None and ob.name not in colls[spec["collection"]].objects:
@@ -3091,6 +5429,8 @@ def frame_all(cam, made, spec, place):
         return ob is not None and (ob.name == target or inside(ob.parent))
 
     solid = [(s, ob) for s, _, ob in made if ob.type in ("MESH", "FONT", "CURVE") and not s.get("hidden")]
+    rooms = [(s, ob) for s, ob in solid if s["kind"] == "room" and ob.name != target]
+    solid = [p for p in solid if p not in rooms] or solid
     ground = ("plane", "grid", "circle")
     shown = [ob for _, ob in solid if inside(ob)] or [ob for s, ob in solid if s["kind"] not in ground] or [ob for _, ob in solid]
     if shown:
@@ -3100,10 +5440,151 @@ def frame_all(cam, made, spec, place):
         back = cam.matrix_world.to_3x3() @ Vector((0, 0, 1))
         middle = sum(pts, Vector()) / len(pts)
         cam.location = co + back * 0.2 * (co - middle).length
+        far = (cam.location - middle).length
+        for s, ob in rooms:
+            # It stays inside of the room, with a wider view instead.
+            (x, y, _), here = s["data"]["size"], ob.matrix_world.inverted() @ middle
+            if abs(here.x) < x / 2 and abs(here.y) < y / 2:
+                eye = ob.matrix_world.inverted() @ cam.location
+                way = eye - here
+                t = min([1.0] + [(half / 2 - 0.15 - h * math.copysign(1, v)) / abs(v) for half, h, v in ((x, here.x, way.x), (y, here.y, way.y)) if abs(v) > 1e-6])
+                cam.location = ob.matrix_world @ (here + way * max(t, 0.1))
+                cam.data.lens = max(cam.data.lens * (cam.location - middle).length / far, 16)
         if cam.data.type == "ORTHO":
             cam.data.ortho_scale = size * 1.1
         cam.data.clip_end = max(cam.data.clip_end, 10 * (co - middle).length)
     bpy.context.view_layer.update()
+
+
+def into_view(scene, made):
+    """Places for `scatter view 2..5`: anywhere in the picture where the camera sees them, that far from it."""
+    cam, todo = scene.camera, {}
+    for s, _, ob in made:
+        if "view" in s:
+            todo.setdefault(s["name"], (s, []))[1].append(ob)
+    if not todo:
+        return
+    layer = bpy.context.view_layer
+    mine = {ob for _, obs in todo.values() for ob in obs}
+    for s, obs in todo.values():
+        with at_line(s["line"]):
+            if cam is None:
+                raise Fail("scatter view needs a camera")
+            near, far, seed = s["view"]
+            put = []
+            corners = cam.data.view_frame(scene=scene)
+            low, high = (Vector([f(c[i] for c in corners) for i in range(3)]) for f in (min, max))
+            for ob in mine:
+                ob.hide_viewport = True
+            layer.update()
+            deps, eye = bpy.context.evaluated_depsgraph_get(), cam.matrix_world.translation
+            for i, ob in enumerate(obs):
+                # With numbers of its own, so that it stays where it is when another one has to move.
+                found, behind, rnd = [], [], random.Random(seed + 7919 * i)
+                for _ in range(300):
+                    # More near ones, which are blurred less: so there are circles of every size.
+                    u, v, d = rnd.random(), rnd.random(), 1 / rnd.uniform(1 / far, 1 / max(near, 1e-3))
+                    p = Vector((low.x + (high.x - low.x) * u, low.y + (high.y - low.y) * v, low.z))
+                    p = p * (d / -low.z) if cam.data.type != "ORTHO" else Vector((p.x, p.y, -d))
+                    p = cam.matrix_world @ p
+                    start = eye + (p - eye) * min(cam.data.clip_start / d, 1) if cam.data.type != "ORTHO" else p + cam.matrix_world.to_3x3().col[2] * d
+                    seen = in_sight(scene, deps, start, p)
+                    if seen:
+                        # As they come, some close together, only not one in front of the other. Behind glass only if there
+                        # is no other place: a light there makes it hard to see what stands in front.
+                        here, apart = found if seen == 1 else behind, min([math.hypot(u - a, v - b) for a, b in put], default=1)
+                        here.append((apart, (u, v), p))
+                        if seen == 1 and (apart > 0.055 or len(found) == 5):
+                            break
+                found = found or behind[:3]
+                if not found:
+                    raise Fail("the camera sees no free place from %s to %s away from it" % (short(near), short(far)))
+                _, uv, p = max(found)
+                put.append(uv)
+                ob.location = ob.parent.matrix_world.inverted() @ p if ob.parent else p
+            for ob in mine:
+                ob.hide_viewport = False
+            layer.update()
+
+
+def in_sight(scene, deps, start, p):
+    """Whether nothing but glass is between two points, as how many surfaces of it and one more; 0 if something else is."""
+    way = p - start
+    left, passed = way.length, 1
+    way.normalize()
+    while left > 1e-4:
+        hit, at, _, _, ob, _ = scene.ray_cast(deps, start, way, distance=left)
+        if not hit:
+            break
+        if not len(ob.material_slots) or not all(clear_through(s.material) for s in ob.material_slots):
+            return 0
+        left -= (at - start).length + 1e-4
+        start = at + way * 1e-4
+        passed += 1
+    return passed
+
+
+def blocked(scene, made):
+    """A camera in or behind a wall sees nothing else. That is said before somebody looks at an empty picture."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    for s, _, cam in made:
+        if cam.type != "CAMERA" or cam.data.type != "PERSP" or "aim" not in s or s["data"].get("fit"):
+            continue
+        goal = bpy.data.objects[s["aim"]].matrix_world.translation if isinstance(s["aim"], str) else Vector(s["aim"])
+        eye, turn = cam.matrix_world.translation, cam.matrix_world.to_quaternion()
+        corners, seen = cam.data.view_frame(scene=scene), set()
+        for u, v in [(0.5, 0.5)] + [(u / 10, v / 10) for u in (1, 3, 7, 9) for v in (1, 3, 7, 9)]:
+            p = [min(c[i] for c in corners) * (1 - w) + max(c[i] for c in corners) * w for i, w in ((0, u), (1, v))]
+            way = turn @ Vector((*p, corners[0].z)).normalized()
+            hit, _, _, _, ob, _ = scene.ray_cast(deps, eye + way * cam.data.clip_start, way, distance=max(0.5 * (goal - eye).length - cam.data.clip_start, 0.01))
+            clear = hit and len(ob.material_slots) and all(clear_through(m.material) for m in ob.material_slots)
+            seen.add(ob.name if hit and not clear and ob.visible_camera else None)
+            if len(seen) > 1 or None in seen:
+                break
+        else:
+            note(s, "it sees nothing but %s, which is right in front of it" % seen.pop())
+
+
+def shines(mat):
+    """Whether a material gives light."""
+    for n in mat.node_tree.nodes if mat and mat.node_tree else ():
+        power = n.inputs.get("Emission Strength" if n.bl_idname == "ShaderNodeBsdfPrincipled" else "Strength")
+        if n.bl_idname in ("ShaderNodeBsdfPrincipled", "ShaderNodeEmission") and (power.is_linked or power.default_value > 0):
+            return True
+    return False
+
+
+SOFT = 0.35  # how much of a card's half is its edge
+
+
+def soft_edges(mat):
+    """The same light, but less of it at the edges, as from a softbox. A sharp edge would show in glass and in ice."""
+    name = mat.name + " soft"
+    if name in bpy.data.materials:
+        return bpy.data.materials[name]
+    skin = [n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"]
+    if len(mat.node_tree.nodes) != 2 or len(skin) != 1 or mat.name.endswith(" soft"):
+        return mat
+    soft = mat.copy()
+    soft.name = name
+    tree = soft.node_tree
+    power = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled").inputs["Emission Strength"]
+    place, parts, both = (tree.nodes.new(n) for n in ("ShaderNodeTexCoord", "ShaderNodeSeparateXYZ", "ShaderNodeMath"))
+    tree.links.new(place.outputs["Generated"], parts.inputs[0])
+    both.operation = "MULTIPLY"
+    last = both
+    for i in range(2):
+        near, edge = tree.nodes.new("ShaderNodeMath"), tree.nodes.new("ShaderNodeMapRange")
+        near.operation, near.inputs[1].default_value = "PINGPONG", 0.5
+        edge.interpolation_type, edge.inputs["From Max"].default_value = "SMOOTHSTEP", SOFT / 2
+        tree.links.new(parts.outputs[i], near.inputs[0])
+        tree.links.new(near.outputs[0], edge.inputs["Value"])
+        tree.links.new(edge.outputs[0], both.inputs[i])
+    last = tree.nodes.new("ShaderNodeMath")
+    last.operation, last.inputs[1].default_value = "MULTIPLY", power.default_value / (1 - SOFT / 2)
+    tree.links.new(both.outputs[0], last.inputs[0])
+    tree.links.new(last.outputs[0], power)
+    return soft
 
 
 def set_flags(made):
@@ -3115,6 +5596,13 @@ def set_flags(made):
                 ob.hide_viewport = True
             if s.get("hide_select"):
                 ob.hide_select = True
+            if s.get("unseen"):  # only in mirrors and through glass
+                ob.visible_camera = False
+                ob.visible_shadow = not any(shines(m.material) for m in ob.material_slots)  # a card that shines stands in no light's way
+            if ob.type == "MESH" and not ob.visible_camera and len(ob.data.polygons) == 1:
+                for m in ob.material_slots:
+                    if shines(m.material):
+                        m.material = soft_edges(m.material)
             if s.get("hidden"):
                 ob.hide_render = True
                 ob.hide_set(True)
@@ -3126,6 +5614,21 @@ def layer_collection(root, name):
         if hit:
             return hit
     return None
+
+
+def set_view(view, key, word):
+    """The view transform or its look. Blender only lists them when one doesn't fit."""
+    try:
+        setattr(view, key, word)
+        return
+    except TypeError as e:
+        names = re.findall(r"'([^']*)'", str(e).split(" not found in ")[-1])
+    for name in names:
+        if norm(word) in (norm(name), norm(name.split(" - ")[-1])):
+            setattr(view, key, name)
+            return
+    what = "there is no view" if key == "view_transform" else "%s has no look" % view.view_transform
+    raise Fail("%s '%s'; it can be %s" % (what, word, ", ".join(names)))
 
 
 def make_scene(scene, spec, made):
@@ -3159,11 +5662,30 @@ def make_scene(scene, spec, made):
             scene.cycles.samples = int(spec["samples"])
         else:
             scene.eevee.taa_render_samples = int(spec["samples"])
-    if "exposure" in spec:
-        scene.view_settings.exposure = spec["exposure"]
-    for key, attr in (("view", "view_transform"), ("look", "look")):
-        if key in spec:
-            setattr(scene.view_settings, attr, spec[key])
+    view = scene.view_settings
+    if spec.get("exposure", "auto") != "auto":
+        view.exposure = spec["exposure"]
+    new = not EDIT and not OPEN
+    if "view" in spec:
+        set_view(view, "view_transform", spec["view"])
+    elif new:
+        with contextlib.suppress(Fail):
+            set_view(view, "view_transform", "AgX")  # Filmic, which had to do before it, makes light wood look like wax
+    if "look" in spec:
+        set_view(view, "look", spec["look"])
+    elif new and view.view_transform in ("AgX", "Filmic"):
+        set_view(view, "look", "Medium High Contrast")  # deep blacks and full colors, as from a camera
+    if "white" in spec:
+        if not hasattr(view, "use_white_balance"):
+            raise Fail("a white balance needs Blender 4.3 or newer")
+        if spec["white"] != "auto":  # see `expose`
+            view.use_white_balance, view.white_balance_temperature = True, spec["white"]
+    if "lens" in spec:
+        lens(scene, spec["lens"])
+    if spec.get("caustics"):
+        bunch_light(scene)
+    for key, v in spec.get("set", {}).items():
+        set_path(scene, key, v)
     if spec.get("transparent"):
         r.film_transparent = True
     if "units" in spec:
@@ -3179,27 +5701,33 @@ def make_scene(scene, spec, made):
 
 
 def build(plan, scene):
+    global FINE
+    FINE = (plan["scene"] or {}).get("engine", "Cycles" if EDIT and scene.render.engine == "CYCLES" else "") == "Cycles"
     bpy.context.view_layer.update()
     delete(plan["deletes"], plan)
     for spec in plan["node_groups"]:
         with at_line(spec["line"]):
             old = bpy.data.node_groups.get(spec["name"])
+            if old and spec.get("keep"):
+                continue
             if old:
                 old.name = "replaced " + spec["name"]
-            tree = bpy.data.node_groups.new(spec["name"], "ShaderNodeTree" if spec["kind"] == "shader" else "GeometryNodeTree")
+            tree = bpy.data.node_groups.new(spec["name"], spec["kind"].capitalize() + "NodeTree")
             if old:
                 old.user_remap(tree)
                 bpy.data.node_groups.remove(old)
             make_interface(tree, spec.get("in", []), "INPUT")
             make_interface(tree, spec.get("out", []), "OUTPUT")
-            if spec["kind"] != "shader":
+            if spec["kind"] == "geometry":
                 tree.is_modifier = True
+            elif spec["kind"] == "compositor":
+                compose(scene, tree)
     for spec in plan["materials"]:
         with at_line(spec["line"]):
             make_material(spec)
     for spec in plan["node_groups"]:
         with at_line(spec["line"]):
-            fill_tree(bpy.data.node_groups[spec["name"]], spec["nodes"], "NodeGroupOutput")
+            fill_tree(bpy.data.node_groups[spec["name"]], spec["nodes"], "NodeGroupOutput", spec.get("keep", False))
     for sock, v in MENU_DEFAULTS:
         try:
             sock.default_value = str(plain(v))
@@ -3232,6 +5760,10 @@ def build(plan, scene):
     with at_line((plan["scene"] or {}).get("line", 1)):
         make_scene(scene, plan["scene"], made)
     if scene.render.engine == "CYCLES" and not ERRORS:
+        if EDIT and "engine" in (plan["scene"] or {}):
+            # What was built for EEVEE has its color on the surface.
+            COLORED.update(m.name for m in bpy.data.materials if m.node_tree and m.node_tree.nodes.get("Light through"))
+        make_room(scene)
         deepen()
     scene.frame_set(scene.frame_current if EDIT else scene.frame_start)
     for s, c, ob in made:
@@ -3239,7 +5771,12 @@ def build(plan, scene):
             with at_line(s["line"]):
                 others = [({"kind": "plane" if min(o.dimensions) < 1e-4 else "mesh"}, None, o) for o in scene.objects] if EDIT else made
                 frame_all(ob, others, s, c)
+    if not ERRORS:
+        into_view(scene, made)
+        tend_hairs(scene)
     set_flags(made)
+    if not ERRORS:
+        blocked(scene, made)
     rename(made)
     for spec, c in zip(plan["collections"], colls):
         lc = layer_collection(bpy.context.view_layer.layer_collection, c.name)
@@ -3258,7 +5795,229 @@ def build(plan, scene):
     return made
 
 
-def preview(scene, path, size, frame=None, camera=None):
+def on_graphics_card(scene):
+    """Lets Cycles use a graphics card, if there is one that can start at once; it is many times as fast."""
+    if scene.render.engine != "CYCLES":
+        return False
+    try:
+        cycles = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA"):
+            if kind in [k[0] for k in cycles.get_device_types(bpy.context)] and cycles.get_devices_for_type(kind):
+                cycles.compute_device_type = kind
+                cycles.get_devices()
+                for d in cycles.devices:
+                    d.use = d.type == kind
+                scene.cycles.device = "GPU"
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def draw(scene, path):
+    """Renders to a file, on the graphics card if that works."""
+    scene.render.filepath = path
+    device = scene.cycles.device if scene.render.engine == "CYCLES" else None
+    card = on_graphics_card(scene)
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError:
+        if not card:
+            raise
+        scene.cycles.device = "CPU"
+        bpy.ops.render.render(write_still=True)
+    if card:
+        scene.cycles.device = device
+
+
+LUMINANCE = (0.2126, 0.7152, 0.0722)
+
+
+def light_meter(scene):
+    """A picture to measure, with three columns in turn: the light that comes from there, the color of what is there, and
+    the light that falls on it. Below 0 where nothing is, or a light itself. The first layer needs `METERED` for it."""
+    if not hasattr(scene, "compositing_node_group"):
+        return None
+    tree = bpy.data.node_groups.new("Light meter", "CompositorNodeTree")
+    tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    picture = tree.nodes.new("CompositorNodeRLayers")
+    image, color, glow, direct, around = (picture.outputs.get(k) for k in ("Image", "Diffuse Color", "Emission", "Diffuse Direct", "Diffuse Indirect"))
+    if color is None or glow is None or direct is None:
+        bpy.data.node_groups.remove(tree)
+        return None
+
+    def node(kind, how, *inputs):
+        n = tree.nodes.new("ShaderNode" + kind)
+        n.operation = how
+        for i, v in enumerate(inputs):
+            if isinstance(v, bpy.types.NodeSocket):
+                tree.links.new(v, n.inputs[i])
+            else:
+                n.inputs[i].default_value = v
+        return n.outputs["Value" if how == "DOT_PRODUCT" or kind == "Math" else "Vector"]
+
+    bright, own = (node("VectorMath", "DOT_PRODUCT", v, LUMINANCE) for v in (image, glow))
+    lit = node("Math", "LESS_THAN", own, node("Math", "MULTIPLY", bright, 0.5))
+    there = node("Math", "GREATER_THAN", node("Math", "MULTIPLY", picture.outputs["Alpha"], lit), 0.5)
+    place, apart = tree.nodes.new("CompositorNodeImageCoordinates"), tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(image, place.inputs[0])
+    tree.links.new(place.outputs["Pixel"], apart.inputs[0])
+    third = node("Math", "MODULO", apart.outputs[0], 3.0)
+    first, last = node("Math", "LESS_THAN", third, 0.75), node("Math", "GREATER_THAN", third, 1.75)
+    falls = node("VectorMath", "ADD", direct, around) if scene.render.engine == "CYCLES" and around else direct
+    all3 = node("VectorMath", "MULTIPLY", image, first)
+    all3 = node("VectorMath", "MULTIPLY_ADD", color, node("Math", "SUBTRACT", 1.0, node("Math", "ADD", first, last)), all3)
+    all3 = node("VectorMath", "MULTIPLY_ADD", falls, last, all3)
+    end = tree.nodes.new("NodeGroupOutput")
+    tree.links.new(node("VectorMath", "MULTIPLY_ADD", all3, there, node("Math", "SUBTRACT", there, 1.0)), end.inputs[0])
+    return tree
+
+
+METERED = ("use_pass_diffuse_color", "use_pass_diffuse_direct", "use_pass_diffuse_indirect", "use_pass_emit")
+
+
+def measured(scene):
+    """From a small render without the sky: how much light comes from the places in it, how light the things there are (only
+    those that have a color, not glass and metal), and which color the light has that falls on them."""
+    r, settings, layer = scene.render, scene.render.image_settings, scene.view_layers[0]
+    ours = [(r, "resolution_x", 240), (r, "resolution_y", max(round(240 * r.resolution_y / r.resolution_x), 1)), (r, "resolution_percentage", 100),
+            (r, "film_transparent", True), (r, "use_motion_blur", False), (r, "use_border", False), (r, "use_compositing", False), (r, "use_sequencer", False),
+            (settings, "file_format", "OPEN_EXR"), (settings, "color_mode", "RGBA"), (settings, "color_depth", "32")]
+    ours += [(scene.cycles, "samples", 48)] if r.engine == "CYCLES" else [(scene.eevee, "taa_render_samples", 16)]
+    passes = [(layer, p, True) for p in METERED if hasattr(layer, p)]
+    kept = [(of, key, getattr(of, key)) for of, key, _ in [*ours, (r, "filepath", ""), *passes]]
+    for of, key, value in passes:
+        setattr(of, key, value)
+    meter = light_meter(scene)
+    if meter:
+        kept.append((scene, "compositing_node_group", scene.compositing_node_group))
+        ours += [(r, "use_compositing", True), (scene, "compositing_node_group", meter)]
+    path = os.path.join(bpy.app.tempdir, "light.exr")
+    image = None
+    try:
+        for of, key, value in ours:
+            setattr(of, key, value)
+        draw(scene, path)
+        image = bpy.data.images.load(path)
+        wide, pixels = image.size[0], numpy.empty(len(image.pixels), dtype=numpy.float32)
+        image.pixels.foreach_get(pixels)
+    except (RuntimeError, OSError):
+        return None
+    finally:
+        for of, key, value in kept:
+            setattr(of, key, value)
+        if image:
+            bpy.data.images.remove(image)
+        if os.path.exists(path):
+            os.remove(path)
+        if meter:
+            bpy.data.node_groups.remove(meter)
+    if not meter:
+        pixels = pixels.reshape(-1, 4)
+        light = pixels[pixels[:, 3] > 0.5][:, :3].astype(numpy.float64) @ LUMINANCE
+        return (light, light[:0], None) if len(light) >= 0.02 * len(pixels) else None
+    pixels = pixels.reshape(-1, wide, 4)[:, :wide // 3 * 3, :3].astype(numpy.float64)
+    light, color, falls = (pixels[:, i::3].reshape(-1, 3) for i in range(3))
+    there = light[:, 0] > -0.5
+    pale = color @ LUMINANCE
+    some = there & (pale > 0.004) & (falls[:, 0] > -0.5)
+    light = light[there] @ LUMINANCE
+    return (light, pale[some], pale[some] @ falls[some]) if len(light) >= 0.02 * len(there) else None
+
+
+def kelvin(light):
+    """The temperature of a color of light, by McCamy's formula."""
+    x, y, z = numpy.array([(0.4124, 0.3576, 0.1805), LUMINANCE, (0.0193, 0.1192, 0.9505)]) @ light
+    n = (x / (x + y + z) - 0.3320) / (0.1858 - y / (x + y + z))
+    return min(max(449 * n**3 + 3525 * n**2 + 6823.3 * n + 5520.33, 1500), 20000)
+
+
+def expose(scene, by=None, white=False):
+    """Sets the exposure as a photographer does, so that lights only matter beside each other: very bright parts don't
+    count, and light and dark things stay what they are. And which light counts as white, as a camera does by itself."""
+    view, found = scene.view_settings, {}
+    lit = any(o.type == "LIGHT" and not o.hide_render for o in scene.objects) or scene.world
+    if scene.camera is None or not lit or scene.render.engine == "BLENDER_WORKBENCH" or by is None and not white:
+        return found
+    places = measured(scene)
+    if places is None:
+        return found
+    light, pales, falls = places
+    light = numpy.sort(light)
+    if by is not None and light[-1] > 1e-5:
+        usual = light[:int(0.95 * len(light)) + 1]
+        middle = math.exp(numpy.log(numpy.maximum(usual, 0.002)).mean())
+        stops = math.log2(0.19 / middle)
+        # In much more light than a lamp gives, all of it is darker, and in little light it stays a bit dark.
+        stops = min(stops * 0.8, 2.5) if stops > 0 else min(stops * 0.3, stops + 1)
+        # A white room is to be white, and a bar of dark wood dark, though a camera would make both of them gray.
+        if len(pales) > 0.05 * len(light):
+            pale = math.log2(math.exp(numpy.log(pales).mean()) / 0.18)
+            stops += min(0.75 * pale, 1.5) if pale > 0 else max(0.5 * pale, -1.5)
+        # But a large part of it is never burnt out.
+        stops = min(stops, math.log2(2.5 / max(light[int(0.9 * len(light))], 1e-4)))
+        view.exposure = found["exposure"] = round(stops + by, 1)
+    if white and hasattr(view, "use_white_balance") and falls is not None and falls.min() > 0:
+        # Half of the tint goes, as people set it who do it by hand: an evening is to look like one.
+        warm = 1e6 / kelvin(falls) - 154
+        view.use_white_balance = True
+        view.white_balance_temperature = found["white"] = 50 * round(1e6 / (154 + min(max(0.5 * warm, -25), 45)) / 50)
+    return found
+
+
+def close_up(scene, name):
+    """Only the part of the picture with this object and what belongs to it, as large as the whole would be."""
+    from bpy_extras.object_utils import world_to_camera_view
+
+    top, cam, r = bpy.data.objects[name], scene.camera, scene.render
+    deps, points = bpy.context.evaluated_depsgraph_get(), []
+    for ob in (top, *top.children_recursive):
+        if ob.type in ("MESH", "CURVE", "FONT") and ob.visible_camera and not ob.hide_render:
+            points += [ob.matrix_world @ Vector(c) for c in ob.evaluated_get(deps).bound_box]
+    seen = [world_to_camera_view(scene, cam, p) for p in points]
+    low, high = ([lim(max(min(p[i], 1), 0) for p in seen) if seen else 0 for i in (0, 1)] for lim in (min, max))
+    if not seen or max(p.z for p in seen) <= 0 or min(high[0] - low[0], high[1] - low[1]) <= 0:
+        raise Fail("'%s' isn't in the picture that %s takes" % (name, cam.name))
+    part = min(max(1.25 * max(high[0] - low[0], high[1] - low[1]), 0.02), 1)
+    r.use_border = r.use_crop_to_border = True
+    for i, k in enumerate("xy"):
+        wide = getattr(r, "resolution_" + k)
+        whole = round(wide / part)
+        start = min(max(round((low[i] + high[i]) / 2 * whole - wide / 2), 0), whole - wide)
+        setattr(r, "resolution_" + k, whole)
+        setattr(r, "border_min_" + k, (start + 0.01) / whole)  # Blender cuts off what is less than a pixel
+        setattr(r, "border_max_" + k, (start + wide + 0.01) / whole)
+    r.use_compositing = False  # the corners of the lens are not here
+
+
+def beyond(scene, made):
+    """What the picture doesn't show, or only a part of: the names of what there is one of, not the legs of a table."""
+    from bpy_extras.object_utils import world_to_camera_view
+
+    bpy.context.view_layer.update()
+    deps, gone, cut = bpy.context.evaluated_depsgraph_get(), [], []
+    for spec, _, ob in made:
+        if ob.type not in ("MESH", "FONT", "CURVE") or ob.hide_render or not ob.visible_camera or len(spec["copies"]) > 1:
+            continue
+        seen = [world_to_camera_view(scene, scene.camera, ob.matrix_world @ Vector(c)) for c in ob.evaluated_get(deps).bound_box]
+        if min(p.z for p in seen) <= 0:
+            if max(p.z for p in seen) <= 0:
+                gone.append(ob)
+            continue
+        sides = [(min(p[i] for p in seen), max(p[i] for p in seen)) for i in (0, 1)]
+        if any(high < 0.01 or low > 0.99 for low, high in sides):
+            gone.append(ob)
+        elif all(high - low < 0.4 for low, high in sides) and any(max(-low, high - 1) > 0.15 * (high - low) for low, high in sides):
+            cut.append(ob)
+    said = []
+    for what, obs in (("not in the picture: ", gone), ("cut off by its edge: ", cut)):
+        names = [ob.name for ob in obs if ob.parent not in obs]
+        if names:
+            said.append(what + ", ".join(names[:5]) + (" +%d" % (len(names) - 5) if len(names) > 5 else ""))
+    return "; ".join(said)
+
+
+def preview(scene, path, size, frame=None, camera=None, near=None):
     """Renders a still. Frames everything and adds a sun if the scene has no camera or light."""
     extra = []
     meshes = [o for o in scene.objects if o.type in ("MESH", "CURVE", "FONT") and not o.hide_render]
@@ -3296,8 +6055,10 @@ def preview(scene, path, size, frame=None, camera=None):
     # A mark by which the next render knows that it may replace this picture.
     r.use_stamp_note, r.stamp_note_text = True, "blendpeek"
     r.image_settings.file_format = "PNG"
-    r.filepath = path
-    bpy.ops.render.render(write_still=True)
+    if near:
+        bpy.context.view_layer.update()
+        close_up(scene, near)
+    draw(scene, path)
 
 
 def run(job):
@@ -3316,8 +6077,19 @@ def run(job):
     scene = bpy.context.scene
     had = {f for f in [*bpy.data.images, *bpy.data.fonts]}
     made = build(job["plan"], scene)
+    said = run_code(job["code"]) if job["code"] else []
+    scene = bpy.context.scene
     if ERRORS:
         return {"errors": ERRORS}
+    asked, white = ((job["plan"]["scene"] or {}).get(k) for k in ("exposure", "white"))
+    if asked is None and not EDIT and (job["render"] or scene.render.engine == "CYCLES" and any(o.lower().endswith(".blend") for o in job["outputs"])):
+        asked = "auto"
+    by = (job["plan"]["scene"] or {}).get("exposure_by", 0)
+    fits = expose(scene, by if asked == "auto" else None, white == "auto")
+    if asked is not None:
+        fit_glow(scene)
+    if EDIT and asked is None and scene.camera and scene.render.engine != "BLENDER_WORKBENCH" and (job["plan"]["world"] or any(ob.type == "LIGHT" for _, _, ob in made)):
+        NOTES.append({"line": 0, "msg": "the exposure is still %s; scene exposure auto fits it to the light" % short(scene.view_settings.exposure)})
     files = [f for f in [*bpy.data.images, *bpy.data.fonts] if f not in had and os.path.isabs(f.filepath) and not f.filepath.startswith("//")]
     full = {f: f.filepath for f in files}
     for out in job["outputs"]:
@@ -3330,17 +6102,42 @@ def run(job):
                 except ValueError:
                     f.filepath = full[f]  # on another drive
             moved = EDIT and os.path.normcase(os.path.dirname(out)) != os.path.normcase(os.path.dirname(job["file"]))
-            bpy.ops.wm.save_as_mainfile(filepath=out, compress=job["compress"], relative_remap=moved)
+            much = not EDIT and sum(len(me.vertices) for me in bpy.data.meshes) > 20000
+            bpy.ops.wm.save_as_mainfile(filepath=out, compress=job["compress"] or much, relative_remap=moved)
         else:
             kind = "GLB" if out.lower().endswith(".glb") else "GLTF_SEPARATE"
             undo = show_plain()
             bpy.ops.export_scene.gltf(filepath=out, export_format=kind, export_apply=True, use_renderable=True)
             for back in undo:
                 back()
-    found = report(made)
+    found, own, out = report(made), scene.camera, ""
     if job["render"]:
-        preview(scene, job["render"], job["render_size"], job["render_frame"], job["render_camera"])
-    return {"errors": [], "objects": len(made), "shapes": found, "notes": NOTES}
+        preview(scene, job["render"], job["render_size"], job["render_frame"], job["render_camera"], job["render_near"])
+        if own and not job["render_near"]:
+            out = beyond(scene, made)
+    return {"errors": [], "objects": len(made), "shapes": found, "notes": NOTES, "said": said, "exposure_by": by, "beyond": out, **fits}
+
+
+def run_code(code):
+    """The Python of `blendpeek run`. Gives the lines that it printed; a mistake is told with its line, like one in a text."""
+    said, own = io.StringIO(), "<code>"
+    names = {"__name__": "__main__", "bpy": bpy, "bmesh": bmesh, "math": math, "random": random, "numpy": numpy, "np": numpy}
+    names.update({"mathutils": mathutils, "Vector": Vector, "Matrix": Matrix, "Euler": Euler, "D": bpy.data, "C": bpy.context})
+    try:
+        with contextlib.redirect_stdout(said):
+            exec(compile(code, own, "exec"), names)
+    except (Exception, SystemExit) as e:
+        if not (isinstance(e, SystemExit) and not e.code):
+            lines = [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.filename == own]
+            if isinstance(e, SyntaxError) and e.filename == own:
+                lines, e = [e.lineno or 0], "%s: %s" % (type(e).__name__, e.msg)
+            else:
+                e = "%s: %s" % (type(e).__name__, e)
+            ERRORS.append({"line": lines[-1] if lines else 0, "msg": " ".join(e.split())[:600]})
+    if bpy.context.object and bpy.context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    lines = [line.rstrip()[:400] for line in said.getvalue().splitlines() if line.strip()]
+    return lines if len(lines) <= 40 else [*lines[:40], "+%d more lines" % (len(lines) - 40)]
 
 
 def report(made):
@@ -3368,7 +6165,11 @@ def report(made):
         one = {"names": [ob.name], "box": there.tolist(), "size": (there[1] - there[0]).tolist()}
         if hasattr(ob.data, "materials"):
             one["mats"] = [s.material.name for s in ob.material_slots if s.material]
-        if spec.get("solid") and spec["kind"] not in ("plane", "grid", "circle", "leaf"):
+        if spec["kind"] == "plant":
+            one["leaves"] = LEAVES.get(label(spec), 0)
+        steps = spec["solid"]["steps"] if spec.get("solid") and "soft" not in spec else []
+        # A plant or a floor of boards is many pieces, so only what was cut or joined is told of those.
+        if spec["kind"] not in ("plane", "grid", "circle", "leaf") and any(spec["kind"] not in GROWN or st["op"] in ("add", "cut", "keep", "hole") for st in steps):
             one.update(facts(me))
         if len(points) > 5000:
             # For many copies the corners have to do.
@@ -3382,8 +6183,8 @@ def report(made):
 
 def run_in_open_blender(plan, base):
     """For `--script`: adds to the open scene and saves nothing."""
-    global BASE
-    BASE = base
+    global BASE, OPEN
+    BASE, OPEN = base, True
     ERRORS.clear()
     kinds = ("objects", "collections", "materials", "node_groups", "worlds", "meshes", "curves", "lights", "cameras", "images", "actions")
     # Names are how the parts refer to each other, so they have to be free.

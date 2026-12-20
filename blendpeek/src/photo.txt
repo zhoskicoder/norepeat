@@ -1,0 +1,55 @@
+# For a picture that should look like a photo. The scene on this page makes one.
+
+# 1. One main light, large or warm, from the side or from behind: a window, the sun, an area light. Little else. Lights only
+#    count beside each other: the exposure fits itself, also to how light things are, and white auto takes half of the tint
+#    out of the light. Glass and metal also need a world image to mirror. Not too hard: a sunny room wants a sky with haze 2.
+# 2. A camera as a person holds it: low, close, lens 50 to 100, dof on what the picture is about, something blurred far
+#    behind it and something cut off by the edge. A whole room: 24 to 30, level, straight at its back wall.
+# 3. True sizes, and no sharp edges: bevel .002 seg 3, arcs in outlines. Cups and pots are hollow (shell) and filled (fill), and
+#    a pane of glass reaches 1 cm into its frame. Black is neutral, #161616: a bluish one looks navy in metal.
+#    Soft things from pillow, napkin, or puff on cloth: a sofa of cubes of fabric, its seats .2 thick | bevel .08 seg 8 | puff .05, its arms .22 wide | bevel .1 seg 8 | puff .035; less looks like a box. A floor of boards in several tones: planks y 5x6 oak #b79d7d/oak #a68a69/oak #c6ae8f. One of the real materials on everything large, and what is used is worn.
+# 4. Nothing quite straight, even or twice the same: rot 0 0 -9..9, scale .9..1.1, a pencil put down askew. And what people
+#    have there: the cord of a lamp and its socket, a handle on the window, a patterned rug, the shadow of a tree on the wall.
+# 5. Build it with --render view.png --render-size 640x360 and look. What looks least real? Correct that with edit and look
+#    again, two or three times; blendpeek render desk.blend mug.png 480x270 --near Mug shows one thing from near. Then the large one: blendpeek render desk.blend desk.png 1920x1280. 128 samples are enough,
+#    because the noise is taken out.
+
+scene 960x640 cycles 128 samples lens white auto
+world image courtyard .6
+light sun 5 size 1.5 #ffd2a0 at -3 -.75 2.4 aim 0 1 .8                # low, through the window
+Room: room 3.4x3x2.6 plaster #ddd5c8 | cut cube 1x1.4x1.5 at -1.75 -.1 1.55
+Frame: cube .05x1.4x1.5 at -1.75 -.1 1.55 #efebe2 rough .4 | cut cube 1x.62x.67 at -1.75 -.1±.34 1.55±.36
+Floor: planks y 3.4x3 oak wide .14
+Desk: cube 1.5x.7x.03 at 0 1.1 .725 walnut rough .35 worn | bevel .003 seg 3
+Mug: lathe 0,0 .036,0 (.0395,.001) .041,.005 .041,.093 at -.02 .96 on Desk rot 0 0 -35 porcelain #a9bcc4 | shell .003 open top | bevel .0012 seg 3 top
+  Handle: tube .039,0,.074 (.074,0,.05) .04,0,.018 r.0065x.0035 porcelain #a9bcc4
+  Coffee: fill .078 coffee
+Books x3: book .16x.23x.024 step 0 0 .024 rot 0 0 -9..9 on Desk at -.34 1.2 #8a4632/#d8cdb6/#46636e
+Vase: lathe 0,0 .03,0 (.034,.002) .035,.02 (.028,.1) .014,.15 (.0135,.17) .016,.18 at .22 1.24 on Desk glass 1.5 rough 0 | shell .0015 open top
+  Water: fill .06
+  Twig: branch h.42 at 0 0 .005
+Note: book .13x.19x.01 at .1 .86 on Desk rot 0 0 24 #2d3b45
+Pencil: cylinder x r.0035 h.17 sides 6 at .11 .87 on Note rot 0 0 52 #d9a521
+Cam: camera 70 at .34 -.18 1.12 aim 0 1 .81 | dof Mug 2.8
+
+# More words for it
+#  scene lens         what a lens and film do: a glow around what is bright, darker corners, grain; lens .5  half of that
+#  scene white 5400   this many kelvin count as white, less makes it bluer; without white, lamps and a low sun stay orange: a bar
+#  scene exposure auto -.5   darker than what fits, .5 brighter; exposure 1.2 stays, so that pictures compare    caustics   light through glass, slow
+#  world sky 24 rot 200 seen 2 haze 2   a low sun through thin haze: soft shadows, not too much contrast; haze 0 is clear and hard
+#  world image interior .3 seen 4   gives light .3, and shows itself as bright as 4 in a window, whatever its light; a sky too. A dark room: .05 seen .15
+#  Behind a window a photo looks real, and a hedge or a lawn that you build doesn't: world image forest .5 seen 2.5 for a garden, city for a street, with
+#    light sun 5 size 1.2 #ffd0a0 at -6 2 3.6 aim 0 1.6 .6 as its low sun. A tree outside then only for its shadow: unseen
+#  light area 20 size .6 spread 60   a narrower beam    light sun 3 size 5   softer shadows, in degrees
+#  camera 28 shift 0 .1   shows more above, 0 -.07 more floor, and walls stay upright    camera 85 blades 7   corners on blurred lights
+#  Far x16: sphere r.04 scatter view 3..6 scale .4..1.5 glow #ff8c28 1..4   blurred lights, 3 to 6 from the camera; brighter ones turn white
+#  Near x8: sphere r.01 scatter view 1.5..2.5 glow #ff9a3c 1..3   and these become smaller circles; begin behind the table
+#  Rye: fill .035 whisky   2 mm higher at the glass, and in its own color: whisky, wine, white wine, beer, tea, coffee, cola, olive oil, honey, juice, milk; any other: glass 1.34 #c73 rough 0
+#  Ice: ice .04 at 0 0 .042 rot 14 -9 28   a cube that melts; the drink closes around it. For a glass at 0 0 that glows, with clear ice and a sheen on the table (dark wood, rough .3, its boards running away from the camera, so that the grain shows):
+#    light area 40 size 1x.7 #fff0e0 at -.9 .5 .5, and two small warm ones low behind it, light area 14 size .35x.5 #ffd9ae at -.48 .64 .25 aim 0 0 .05
+#    and light area 6 size .3x.4 #ffcf9a at .4 .5 .25 aim 0 0 .04. A light right behind the glass lies on the ice like a plate of stone
+#  Meadow: plane 60x60 grass | noise .4 size 5 | pile .08    Rocks x9: rock .5 scatter 9x4 scale .3..1.5 rot 0..360 at 0 0 .08   half in it
+#  Card: plane .08x.035 at 0 .06 .03 rot 90 0 0 glow #ffd2a0 .8 unseen   close behind a drink without ice, which then glows; as wide as the glass and as high as the liquid, and the same behind a bottle. Its edges are soft, and it casts no shadow; in ice it would show as a yellow piece
+#  Label: cube .07x.0004x.035 at 0 -.035 .04 paper | wrap .035   bent around a jar of that radius at 0 0; text too
+#  after | : flute 32 .0014 from .004 to .047   grooves of cut glass    pile .015   a rug, a lawn    fur .03   hairs all around
+#  A lamp: glow on the bulb, and a light point in it; its shade linen | shell .002 open top bottom

@@ -149,6 +149,54 @@ struct Stmt {
     children: Vec<Stmt>,
 }
 
+/// The name that a line gives its part.
+fn stmt_name(s: &Stmt) -> Option<String> {
+    find_top(&s.text, ":").and_then(|i| name_of(split_count(&s.text[..i]).0).ok())
+}
+
+fn named_stmt<'a>(v: &'a mut [Stmt], name: &str) -> Option<&'a mut Stmt> {
+    for s in v {
+        if stmt_name(s).as_deref() == Some(name) {
+            return Some(s);
+        }
+        if let Some(s) = named_stmt(&mut s.children, name) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Takes out the lines that name what they fill: `Juice: fill Glass .08`.
+fn take_fills(v: &mut Vec<Stmt>, out: &mut Vec<(String, Stmt)>) {
+    let mut i = 0;
+    while i < v.len() {
+        take_fills(&mut v[i].children, out);
+        let text = &v[i].text;
+        let from = find_top(text, ":").map_or(0, |i| i + 1);
+        let named = text[from..].trim_start().strip_prefix("fill ").and_then(|rest| {
+            let w = words(rest);
+            let number = |w: &str| plain_number(w.strip_prefix('h').unwrap_or(w)).is_some();
+            let named = w.len() > 1 && !number(w[0]) && number(w[1]);
+            named.then(|| (w[0].as_ptr() as usize - text.as_ptr() as usize, w[0].len()))
+        });
+        let Some((at, len)) = named else {
+            i += 1;
+            continue;
+        };
+        let mut s = v.remove(i);
+        match name_of(&s.text[at..at + len]) {
+            Ok(name) => {
+                s.text.replace_range(at..at + len, "");
+                out.push((name, s));
+            }
+            Err(_) => {
+                v.insert(i, s);
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Logical lines: comments and blanks dropped, open brackets continue the line.
 fn logical_lines(src: &str, problems: &mut Vec<Problem>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
@@ -408,8 +456,17 @@ pub fn find_objects(s: &Summary, what: &str) -> Result<Vec<String>, String> {
 
 /// What can stand in the line of an object, for "did you mean".
 fn all_words<'a>() -> impl Iterator<Item = &'a str> {
-    let ready = ready_made().iter().flat_map(|r| &r.words);
-    OBJECT_WORDS.iter().chain(STEPS).chain(SECTIONS).chain(LOOKS).chain(ready).copied()
+    let ready = ready_made().iter().flat_map(|r| r.words.iter().copied().chain(r.kinds.iter().map(|k| k.0)));
+    OBJECT_WORDS.iter().chain(STEPS).chain(SECTIONS).chain(LOOKS).copied().chain(ready)
+}
+
+/// What somebody may have meant by an unknown word.
+fn known_words<'a>() -> impl Iterator<Item = &'a str> {
+    let clear = CLEAR.iter().flat_map(|c| c.0.iter().copied()).filter(|w| !w.contains(' '));
+    all_words()
+        .chain(clear)
+        .chain(patterns().iter().flat_map(|p| p.0.iter().copied()))
+        .chain(HOUSE_PLANTS.iter().map(|p| p.0))
 }
 
 /// SplitMix64: small, and the same on every machine, so a scene builds the same everywhere.
@@ -451,6 +508,22 @@ const MESHES: &[&str] = &[
     "prism",
     "lathe",
     "mesh",
+    "planks",
+    "pillow",
+    "plant",
+    "branch",
+    "tree",
+    "bush",
+    "rock",
+    "ice",
+    "book",
+    "room",
+    "spoon",
+    "fork",
+    "knife",
+    "napkin",
+    "towel",
+    "fill",
 ];
 const OTHER_KINDS: &[&str] = &["tube", "text", "empty", "camera", "light", "copy"];
 const OBJECT_WORDS: &[&str] = &[
@@ -482,27 +555,68 @@ const OBJECT_WORDS: &[&str] = &[
     "ortho",
     "lens",
     "clip",
+    "shift",
+    "blades",
+    "spread",
     "dof",
     "extrude",
     "bevel",
     "align",
     "font",
+    "wide",
+    "long",
+    "leaves",
+    "stems",
+    "wall",
+    "skirt",
     "instancing",
     "verts",
     "faces",
     "hidden",
+    "unseen",
     "hide_render",
     "hide_viewport",
     "hide_select",
 ];
 const LIGHTS: &[&str] = &["point", "sun", "spot", "area"];
-const FLAGS: &[&str] = &["hidden", "hide_render", "hide_viewport", "hide_select"];
+const FLAGS: &[&str] = &["hidden", "unseen", "hide_render", "hide_viewport", "hide_select"];
 /// A mesh of a file is only its points.
 const KEPT: &str = "a shape that is in the file has only its size, like size 1x1x.5; for another shape, \
      delete it with '- Name' and write it anew";
 const SECTIONS: &[&str] = &["mods", "mats", "parent", "constraints", "props", "keys", "set"];
 /// What can be done to a shape after `|`. Steps run in the order they are written.
-const STEPS: &[&str] = &["add", "cut", "keep", "hole", "bevel", "shell", "mirror", "noise", "puff", "move"];
+const STEPS: &[&str] = &[
+    "add", "cut", "keep", "hole", "bevel", "shell", "mirror", "noise", "puff", "melt", "flute", "wrap", "pile", "fur",
+    "move",
+];
+/// Shapes that are never quite even, each name its own way, with the materials they have if the text gives none.
+const GROWN: &[(&str, &[&str])] = &[
+    ("planks", &["wood"]),
+    ("pillow", &["fabric"]),
+    ("plant", &["leaf", "bark"]),
+    ("branch", &["bark"]),
+    ("tree", &["leaf #78893f", "bark"]),
+    ("bush", &["leaf #67803a", "bark"]),
+    ("rock", &["stone"]),
+    ("ice", &["ice"]),
+    ("leaf", &["leaf"]),
+    ("book", &["cover", "paper"]),
+    ("room", &["plaster", "skirting"]),
+    ("spoon", &["cutlery"]),
+    ("fork", &["cutlery"]),
+    ("knife", &["cutlery"]),
+    ("napkin", &["linen"]),
+    ("towel", &["wool"]),
+    ("fill", &["clear water"]),
+];
+/// House plants that people know by their names, `plant fig h1.6`, with other names for them and their materials.
+const HOUSE_PLANTS: &[(&str, &[&str], &[&str])] = &[
+    ("fig", &["fiddle", "ficus"], &["leaf #426a2c", "bark #7d6b57"]),
+    ("monstera", &["philodendron"], &["leaf #34602a"]),
+    ("palm", &["areca", "kentia"], &["leaf #557f35"]),
+    ("snake", &["sansevieria"], &["leaf #48673f", "leaf #c3b765"]),
+    ("olive", &[], &["leaf #76865f", "bark #85786a"]),
+];
 /// Shapes that can lie along another axis: `cylinder x r0.5 h2`.
 const TURNED: &[&str] = &["cylinder", "cone", "torus", "circle", "plane", "prism", "lathe", "hole"];
 /// Shapes given by a list of points, with the numbers each point has.
@@ -515,6 +629,10 @@ fn kind_of(w: &str) -> Option<&'static str> {
         "cyl" => "cylinder",
         "ball" => "sphere",
         "revolve" => "lathe",
+        "boards" => "planks",
+        "cushion" => "pillow",
+        "hedge" | "shrub" => "bush",
+        "boulder" => "rock",
         // `sun 3` for `light sun 3`
         w if LIGHTS.contains(&w) => "light",
         w => w,
@@ -532,11 +650,27 @@ const COLORS: &[(&str, &str, f64, f64)] = &[
     ("purple", "#7a3fc0", 0.0, 0.5),
     ("pink", "#f08ab0", 0.0, 0.5),
     ("cyan", "#20b8c8", 0.0, 0.5),
-    ("brown", "#6b4423", 0.0, 0.6),
+    ("brown", "#6b4423", 0.0, 0.5),
     ("black", "#101010", 0.0, 0.5),
     ("white", "#f0f0f0", 0.0, 0.5),
     ("gray", "#808080", 0.0, 0.5),
     ("grey", "#808080", 0.0, 0.5),
+    ("navy", "#1f2c4a", 0.0, 0.5),
+    ("teal", "#1f6f72", 0.0, 0.5),
+    ("turquoise", "#2fb5aa", 0.0, 0.5),
+    ("olive", "#6c6b3a", 0.0, 0.5),
+    ("sage", "#9aa88a", 0.0, 0.5),
+    ("mustard", "#cf9f2f", 0.0, 0.5),
+    ("maroon", "#6b1f2a", 0.0, 0.5),
+    ("burgundy", "#651d31", 0.0, 0.5),
+    ("violet", "#7d4bc0", 0.0, 0.5),
+    ("lavender", "#a99bd0", 0.0, 0.5),
+    ("coral", "#ef7a5c", 0.0, 0.5),
+    ("beige", "#d9c9ae", 0.0, 0.5),
+    ("tan", "#c6a379", 0.0, 0.5),
+    ("cream", "#f0e6d2", 0.0, 0.5),
+    ("ivory", "#f3eee0", 0.0, 0.5),
+    ("charcoal", "#34373b", 0.0, 0.5),
     ("gold", "#ffc356", 1.0, 0.25),
     ("silver", "#d8d8dc", 1.0, 0.25),
     ("steel", "#9a9da3", 1.0, 0.35),
@@ -545,19 +679,33 @@ const COLORS: &[(&str, &str, f64, f64)] = &[
     ("chrome", "#e4e6ea", 1.0, 0.05),
     ("copper", "#d97f52", 1.0, 0.3),
     ("bronze", "#b0763c", 1.0, 0.35),
-    ("brass", "#d9b04a", 1.0, 0.3),
+    ("brass", "#d3ae70", 1.0, 0.3),
     ("wood", "#8a5a2b", 0.0, 0.6),
     ("stone", "#85827c", 0.0, 0.85),
     ("concrete", "#9b9a96", 0.0, 0.9),
+    ("aluminum", "#c9cbcf", 1.0, 0.35),
+    ("aluminium", "#c9cbcf", 1.0, 0.35),
+    ("plastic", "#d9d9d6", 0.0, 0.35),
     ("rubber", "#1a1a1a", 0.0, 0.9),
     ("grass", "#4a7a2c", 0.0, 0.9),
 ];
 /// Words that describe a material: `#555 metal rough .4`.
-const LOOKS: &[&str] = &["metal", "metallic", "rough", "roughness", "glow", "emission", "glass", "alpha", "coat"];
+const LOOKS: &[&str] =
+    &["metal", "metallic", "rough", "roughness", "glow", "emission", "glass", "alpha", "coat", "bump", "worn"];
+
+/// What people say for `worn`: `old oak`, `scratched brass`.
+const AGED: &[&str] = &["old", "used", "aged", "weathered", "scuffed", "scratched"];
+
+fn is_look(w: &str) -> bool {
+    LOOKS.contains(&w) || AGED.contains(&w) || w == "frosted"
+}
 
 /// A material that comes with a texture: `wood #b98a56 rough .4`.
 struct Ready {
     words: Vec<&'static str>,
+    /// Words for it that come with another color: `walnut`.
+    /// Its word, its color, and how strong its pattern is: `maple*.4` is calmer than the others.
+    kinds: Vec<(&'static str, Value, f64)>,
     color: Value,
     rough: f64,
     nodes: Vec<&'static str>,
@@ -567,11 +715,14 @@ struct Ready {
 /// different for each object.
 const READY_START: &[&str] = &[
     "Part: ObjectInfo",
+    "Piece: Attribute(attribute_name=\".piece\")",
+    "Both: Math(ADD) | Value[0]<-Part.Random, Value[1]<-Piece.Fac",
+    "Each: Math(FRACT) | Value[0]<-Both.Value",
     "Where: TexCoord",
     "Along: Attribute(attribute_name=\".grain\")",
     "Here: Mix(VECTOR) | Factor<-Along.Alpha, A<-Where.Object, B<-Along.Vector",
     "Size: VectorMath(SCALE) | Vector<-Here.Result, Scale=%1",
-    "Own: Math(MULTIPLY) | Value[0]<-Part.Random, Value[1]=57",
+    "Own: Math(MULTIPLY) | Value[0]<-Each.Value, Value[1]=57",
 ];
 
 /// The materials in `materials.txt`: a line with the words for it, its color and roughness, then its nodes.
@@ -583,30 +734,185 @@ fn ready_made() -> &'static [Ready] {
             if let (true, Some(r)) = (l.starts_with(' '), all.last_mut()) {
                 r.nodes.push(l.trim());
             } else if let Some((words, look)) = l.split_once(':') {
-                let (color, rough) = look.trim().split_once(' ').unwrap_or((look.trim(), ".5"));
-                let color = json!({ "color": hex(color) });
-                let (words, rough) = (words.split(' ').collect(), plain_number(rough).unwrap_or(0.5));
-                all.push(Ready { words, color, rough, nodes: READY_START.to_vec() });
+                let look: Vec<&str> = look.split_whitespace().collect();
+                let color = |w: &str| json!({ "color": hex(w) });
+                let kinds = look[2..].chunks(2).map(|k| {
+                    let (word, strong) = k[0].split_once('*').unwrap_or((k[0], "1"));
+                    (word, color(k[1]), plain_number(strong).unwrap_or(1.0))
+                });
+                let kinds = kinds.collect();
+                let (words, rough) = (words.split(' ').collect(), plain_number(look[1]).unwrap_or(0.5));
+                all.push(Ready { words, kinds, color: color(look[0]), rough, nodes: READY_START.to_vec() });
             }
         }
         all
     })
 }
 
-fn is_ready(w: &str) -> bool {
-    ready_made().iter().any(|r| r.words.contains(&w))
+/// Clear things that people know by name: how much they bend light, and their color through so many meters of them. So
+/// they look right in a small glass and in a bottle.
+const CLEAR: &[(&[&str], f64, &str, f64)] = &[
+    (&["white wine"], 1.34, "#f3e9b0", 0.05),
+    (&["red wine", "wine", "port"], 1.35, "#f0819c", 0.005),
+    (&["whisky", "whiskey", "bourbon", "scotch", "rum", "brandy", "cognac"], 1.36, "#e19020", 0.05),
+    (&["beer", "lager", "ale", "cider"], 1.34, "#f1c847", 0.05),
+    (&["green tea"], 1.33, "#e9dd8a", 0.05),
+    (&["black tea", "tea"], 1.33, "#f2bf46", 0.02),
+    (&["black coffee", "coffee", "espresso"], 1.34, "#b76927", 0.003),
+    (&["cola", "coke"], 1.35, "#dfb782", 0.01),
+    (&["olive oil", "oil"], 1.47, "#ecd04a", 0.05),
+    (&["honey", "syrup"], 1.49, "#f2bf27", 0.03),
+    (&["ice"], 1.31, "#ffffff", 0.0),
+];
+
+/// Whether a word is one of them, or the end of one: `whisky`, `oil`.
+fn is_clear(w: &str) -> bool {
+    CLEAR.iter().any(|c| c.0.contains(&w))
 }
 
-/// The numbers of a ready-made material: `@2` is a length, `%2` one over a length, `~.1` as rough as asked for and .1 more.
-fn fill_in(line: &str, size: f64, rough: f64) -> String {
+/// `whisky` in words that a material is made of. Its own color counts unless there is another, which is then that of
+/// all of it, as with other colored glass.
+fn poured(text: &str) -> String {
+    let all = words(text);
+    let found = CLEAR.iter().find_map(|c| {
+        let name = |n: &&str| {
+            let n = words(n);
+            (0..all.len()).find(|i| all[*i..].starts_with(&n)).map(|i| (i, n.len()))
+        };
+        c.0.iter().find_map(name).map(|at| (c, at))
+    });
+    let Some(((_, bend, color, deep), (at, n))) = found else { return text.to_string() };
+    let rest = [&all[..at], &all[at + n..]].concat();
+    let colored =
+        (0..rest.len()).any(|i| !has_owner(&rest, i) && (hex(rest[i]).is_some() || color_name(rest[i]).is_some()));
+    let mut out = format!("glass {bend}");
+    if !rest.iter().any(|w| w.starts_with("rough")) {
+        out += " rough 0";
+    }
+    if !colored {
+        out += &format!(" {color}");
+        if *deep > 0.0 {
+            out += &format!(" depth {deep}");
+        }
+    }
+    format!("{out} {}", rest.join(" ")).trim_end().to_string()
+}
+
+/// The words for a pattern, how large it is in meters, and its nodes.
+type Pattern = (Vec<&'static str>, f64, Vec<&'static str>);
+
+/// The patterns in `patterns.txt`, which any material can have.
+fn patterns() -> &'static [Pattern] {
+    static ALL: OnceLock<Vec<Pattern>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<Pattern> = Vec::new();
+        for l in include_str!("patterns.txt").lines() {
+            if let (true, Some(p)) = (l.starts_with(' '), all.last_mut()) {
+                p.2.push(l.trim());
+            } else if let Some((words, size)) = l.split_once(':') {
+                all.push((words.split(' ').collect(), plain_number(size.trim()).unwrap_or(0.1), Vec::new()));
+            }
+        }
+        all
+    })
+}
+
+fn is_pattern(w: &str) -> bool {
+    patterns().iter().any(|p| p.0.contains(&w))
+}
+
+/// Whether the color at `i` is not that of the material, but of the word before it: `glow #fa5`, `stripes #c33`,
+/// `stripes .04 #c33`.
+fn has_owner(w: &[&str], i: usize) -> bool {
+    let owns = |w: &str| ["glow", "emission"].contains(&w) || is_pattern(w);
+    i > 0 && owns(w[i - 1]) || i > 1 && is_pattern(w[i - 2]) && plain_number(w[i - 1]).is_some()
+}
+
+/// Gives nodes a pattern, in the place of their color: that color, and another one where the pattern is.
+fn add_pattern(line: usize, nodes: &mut Vec<Value>, asked: &Value, color: &Value) {
+    let Some(made) = patterns().iter().find(|p| asked[0].as_str().is_some_and(|w| p.0.contains(&w))) else { return };
+    let own = |c: [f64; 4]| {
+        // Darker than a light material, lighter than a dark one.
+        let light = 0.2 * c[0] + 0.7 * c[1] + 0.1 * c[2] > 0.14;
+        [0, 1, 2, 3].map(|i| {
+            if i == 3 {
+                c[3]
+            } else if light {
+                0.2 * c[i]
+            } else {
+                0.3 * c[i] + 0.55
+            }
+        })
+    };
+    let ground = serde_json::from_value(color["color"].clone()).unwrap_or([0.5; 4]);
+    let other = asked[1].as_array().into_iter().flatten().find(|v| v.get("color").is_some()).cloned();
+    let other = other.unwrap_or_else(|| json!({ "color": own(ground) }));
+    let size = asked[1].as_array().into_iter().flatten().find_map(Value::as_f64).filter(|n| *n > 0.0).unwrap_or(made.1);
+    let names: Vec<String> = nodes.iter().filter_map(|n| Some(n["name"].as_str()?.to_string())).collect();
+    let names: Vec<String> =
+        names.into_iter().chain(made.2.iter().filter_map(|l| Some(l.split_once(':')?.0.to_string()))).collect();
+    for i in nodes.iter_mut().filter_map(|n| n["inputs"].as_array_mut()).flatten() {
+        if i["value"] == json!({ "word": "COLOR" }) {
+            *i = json!({ "key": i["key"], "index": i["index"], "from": "Pattern", "socket": "Result", "socket_index": null, "muted": false });
+        }
+    }
+    let mix = "Pattern: Mix(RGBA) | Factor<-Inside.Value, A=COLOR, B=OTHER";
+    nodes.extend(
+        made.2.iter().chain([&mix]).filter_map(|l| node(line, &fill_in(l, size, 0.0, 1.0), &names, false).ok()),
+    );
+    for i in nodes.iter_mut().filter_map(|n| n["inputs"].as_array_mut()).flatten() {
+        if i["value"] == json!({ "word": "OTHER" }) {
+            i["value"] = other.clone();
+        }
+    }
+}
+
+/// `walnut worn`: it shines more in one place than in the other, as a table that has been used. `worn 2` is twice that.
+fn add_wear(line: usize, nodes: &mut Vec<Value>, strong: f64) {
+    let skin = nodes.iter_mut().find(|n| n["name"] == "Skin").and_then(|n| n["inputs"].as_array_mut());
+    let Some(rough) = skin.and_then(|i| i.iter_mut().find(|i| i["key"] == "Roughness")) else { return };
+    let mut before = rough.clone();
+    *rough = json!({ "key": "Roughness", "index": before["index"], "from": "Sheen", "socket": "Value", "socket_index": null, "muted": false });
+    let lines = [
+        "Held: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value".to_string(),
+        "Handled: TexNoise | Vector<-Held.Vector, Scale=9, Detail=8, Roughness=.66".into(),
+        format!(
+            "Rubbed: MapRange | Value<-Handled.Factor, From Min=.35, From Max=.65, To Min={}, To Max={}",
+            (1.0 - 0.25 * strong).max(0.05),
+            1.0 + 0.3 * strong
+        ),
+        "Sheen: Math(MULTIPLY, use_clamp) | Value[0]=1, Value[1]<-Rubbed.Result".into(),
+    ];
+    let names: Vec<String> = ["Size", "Own", "Held", "Handled", "Rubbed", "Sheen"].map(String::from).to_vec();
+    nodes.extend(lines.iter().filter_map(|l| node(line, l, &names, false).ok()));
+    if let Some(i) = nodes.last_mut().and_then(|n| n["inputs"].as_array_mut()).and_then(|i| i.first_mut()) {
+        (before["key"], before["index"]) = (i["key"].take(), i["index"].take());
+        *i = before;
+    }
+}
+
+impl Ready {
+    fn is(&self, w: &str) -> bool {
+        self.words.contains(&w) || self.kinds.iter().any(|k| k.0 == w)
+    }
+}
+
+fn is_ready(w: &str) -> bool {
+    ready_made().iter().any(|r| r.is(w)) || is_clear(w)
+}
+
+/// The numbers of a ready-made material: `@2` is a length, `%2` one over a length, `~.1` as rough as asked for and .1 more,
+/// `^2` times how strong the pattern of this kind is.
+fn fill_in(line: &str, size: f64, rough: f64, strong: f64) -> String {
     let (mut out, mut rest) = (String::new(), line);
-    while let Some(i) = rest.find(['@', '%', '~']) {
+    while let Some(i) = rest.find(['@', '%', '~', '^']) {
         let end =
             rest[i + 1..].find(|c: char| !c.is_ascii_digit() && !".-".contains(c)).map_or(rest.len(), |e| i + 1 + e);
         let n = plain_number(&rest[i + 1..end]).unwrap_or(0.0);
         let v = match rest.as_bytes()[i] {
             b'@' => n * size,
             b'%' => n / size,
+            b'^' => n * strong,
             _ => (rough + n).clamp(0.0, 1.0),
         };
         out.push_str(&rest[..i]);
@@ -626,23 +932,75 @@ fn textured(line: usize, looks: &mut Vec<Value>, color: Option<Value>) -> Option
         })?;
         Some(looks.remove(i)[1].take())
     };
-    let asked = take(&["ready"])?;
-    let made = ready_made().iter().find(|r| r.words.iter().any(|w| asked[0] == json!(w)))?;
-    let color = take(&["color", "basecolor"]).map(|v| v[0].clone()).or(color).unwrap_or_else(|| made.color.clone());
-    let rough = take(&["rough", "roughness"]).and_then(|v| v[0].as_f64()).unwrap_or(made.rough);
+    let pattern = take(&["pattern"]);
+    let worn = take(&["worn"]).map(|v| v[0].as_f64().unwrap_or(1.0));
+    let asked = take(&["ready"]).or((pattern.is_some() || worn.is_some()).then(|| json!(["(any)"])))?;
+    let word = asked[0].as_str()?;
+    let made = ready_made().iter().find(|r| r.is(word))?;
+    let (own, strong) = made.kinds.iter().find(|k| k.0 == word).map_or((&made.color, 1.0), |k| (&k.1, k.2));
+    let mut color = take(&["color", "basecolor"]).map(|v| v[0].clone()).or(color);
+    // `brass rough .3` has that of brass and then this one, which counts.
+    let mut rough = made.rough;
+    while let Some(v) = take(&["rough", "roughness"]) {
+        rough = v[0].as_f64().unwrap_or(rough);
+    }
     let size = asked[1].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+    let bump = take(&["bump"]).and_then(|v| v[0].as_f64()).unwrap_or(1.0);
+    if color.is_none() && made.words[0] == "(any)" {
+        let has = |words: &[&str]| looks.iter().any(|l| l[0].as_str().is_some_and(|w| words.contains(&w)));
+        let clear = has(&["glass", "transmission"]);
+        let plain = if clear { "#ffffff" } else { "#e7e7e7" };
+        color = (clear || has(&["metal", "metallic"])).then(|| json!({ "color": hex(plain) }));
+    }
+    let color = color.unwrap_or_else(|| own.clone());
     let names: Vec<String> = made.nodes.iter().filter_map(|l| Some(l.split_once(':')?.0.to_string())).collect();
     let mut nodes: Vec<Value> =
-        made.nodes.iter().filter_map(|l| node(line, &fill_in(l, size, rough), &names).ok()).collect();
+        made.nodes.iter().filter_map(|l| node(line, &fill_in(l, size, rough, strong), &names, false).ok()).collect();
+    if let Some(asked) = &pattern {
+        add_pattern(line, &mut nodes, asked, &color);
+    }
     for i in nodes.iter_mut().filter_map(|n| n["inputs"].as_array_mut()).flatten() {
         if i["value"] == json!({ "word": "COLOR" }) {
             i["value"] = color.clone();
         }
     }
+    // `plaster bump 2`: twice as deep.
+    for n in nodes.iter_mut().filter(|n| n["type"] == "Bump") {
+        for i in n["inputs"].as_array_mut().into_iter().flatten().filter(|i| i["key"] == "Distance") {
+            i["value"] = json!(i["value"].as_f64().unwrap_or(0.0) * bump);
+        }
+    }
+    if let Some(strong) = worn {
+        add_wear(line, &mut nodes, strong);
+    }
+    // Wood that is smooth has varnish on it, which mirrors more than bare wood.
+    if made.words[0] == "wood" {
+        let skin = nodes.iter_mut().find(|n| n["name"] == "Skin").and_then(|n| n["inputs"].as_array_mut());
+        if let Some(i) = skin.and_then(|i| i.iter_mut().find(|i| i["key"] == "Specular IOR Level")) {
+            i["value"] = json!(crate::fmt::round6(0.25 + 0.25 * ((0.45 - rough) / 0.2).clamp(0.0, 1.0)));
+        }
+    }
     if let Some(paint) = nodes.iter_mut().find(|n| n["name"] == "Paint") {
-        paint["label"] = json!(made.words[0]);
+        let shown = pattern.as_ref().and_then(|p| p[0].as_str());
+        paint["label"] =
+            json!(shown.map_or(made.words[0].into(), |p| format!("{} {p}", made.words[0]).replace("(any) ", "")));
     }
     Some((json!(nodes), json!({ "color": color, "rough": rough })))
+}
+
+/// `bump` says how deep a texture is, so there has to be one.
+fn has_texture(looks: &[Value]) -> Res<()> {
+    match looks.iter().any(|l| l[0] == "bump") {
+        true => Err("'bump' goes with the word for a texture, as in plaster bump 2".into()),
+        false => Ok(()),
+    }
+}
+
+fn without_bump(text: &str) -> Option<String> {
+    let mut w: Vec<&str> = text.split_whitespace().collect();
+    let i = w.iter().position(|w| *w == "bump")?;
+    w.drain(i..(i + 2).min(w.len()));
+    Some(w.join(" "))
 }
 
 /// `Red` as a material of that name, if it is a color.
@@ -657,9 +1015,32 @@ fn named_color(w: &str) -> Option<Value> {
             json!({ "name": w, "color": plain["color"]["color"], "looks": [], "nodes": nodes, "plain": plain }),
         );
     }
+    if is_clear(&word) {
+        let mut made = mix(0, &word).ok()?;
+        made["name"] = json!(w);
+        made.as_object_mut()?.remove("used");
+        return Some(made);
+    }
     let (_, code, metallic, roughness) = COLORS.iter().find(|c| w.eq_ignore_ascii_case(c.0))?;
     let looks = [("metallic", metallic), ("roughness", roughness)].map(|(k, v)| json!([k, [v]]));
     Some(json!({ "name": w, "color": hex(code), "looks": looks }))
+}
+
+/// A material that a shape has by itself.
+fn own_material(w: &str) -> Option<Value> {
+    match w {
+        "cover" => Some(json!({ "name": w, "color": hex("#3f5263"), "looks": [["roughness", [0.6]]] })),
+        "skirting" => Some(json!({ "name": w, "color": hex("#efede8"), "looks": [["roughness", [0.45]]] })),
+        "cutlery" => {
+            Some(json!({ "name": w, "color": hex("#c6c7c9"), "looks": [["metallic", [1.0]], ["roughness", [0.13]]] }))
+        }
+        "clear water" => {
+            let looks = json!([["transmission", [1.0]], ["ior", [1.33]], ["roughness", [0.0]]]);
+            Some(json!({ "name": w, "color": hex("#ffffff"), "looks": looks }))
+        }
+        _ if w.contains(' ') => mix(0, w).ok(),
+        _ => named_color(w),
+    }
 }
 
 /// Something done to the shape of a line.
@@ -691,6 +1072,8 @@ struct Object {
     step: Vec<f64>,
     ring: Option<f64>,
     scatter: Option<Vec<f64>>,
+    /// `scatter view 2..5`: somewhere in the picture, that far from the camera.
+    view: Option<(f64, f64)>,
     gap: f64,
     /// Scattered copies stay this far from the middle.
     clear: f64,
@@ -731,6 +1114,7 @@ impl Object {
             step: vec![],
             ring: None,
             scatter: None,
+            view: None,
             gap: 0.0,
             clear: 0.0,
             seed: 0,
@@ -1009,8 +1393,8 @@ fn parse_change(line: usize, name: String, kind: &str, rest: &str) -> Res<Object
     let allowed: &[&str] = match kind {
         "text" => &["body", "size", "extrude", "bevel", "align", "font"],
         "tube" => &["radius", "size", "bevel", "extrude"],
-        "light" => &["light", "strength", "color", "size", "cone", "blend"],
-        "camera" => &["lens", "ortho", "clip", "dof", "fit"],
+        "light" => &["light", "strength", "color", "size", "cone", "blend", "spread"],
+        "camera" => &["lens", "ortho", "clip", "dof", "fit", "shift", "blades"],
         "empty" => &["size", "display", "instancing"],
         _ => &["size"],
     };
@@ -1031,7 +1415,15 @@ fn has_surface(kind: &str) -> bool {
 
 /// The words before the first `|`, or the shape of a step.
 fn shape(line: usize, name: String, counts: Vec<usize>, text: &str, step: &'static str) -> Res<Object> {
-    let text = tidy(text);
+    let mut text = tidy(text);
+    // `cut x9 cube .1`, as it is said: nine cubes.
+    if let [count, kind, ..] = words(&text)[..] {
+        let many = count.strip_prefix('x').is_some_and(|n| n.split('x').all(|n| n.parse::<u32>().is_ok()));
+        if many && step != "hole" && kind_of(kind).is_some() {
+            let rest = &text[kind.as_ptr() as usize - text.as_ptr() as usize + kind.len()..];
+            text = format!("{kind} {count}{rest}");
+        }
+    }
     let mut c = Cursor::new(&text);
     let kinds = || MESHES.iter().chain(OTHER_KINDS).copied();
     let list = || kinds().collect::<Vec<_>>().join(", ");
@@ -1042,6 +1434,7 @@ fn shape(line: usize, name: String, counts: Vec<usize>, text: &str, step: &'stat
         w = c.next().ok_or_else(|| format!("what is it? Use one of: {}", list()))?;
         kind_of(w).ok_or_else(|| {
             let hint = match did_you_mean(w, kinds()) {
+                _ if HOUSE_PLANTS.iter().any(|p| p.0 == w) => format!("; a house plant is: plant {w} h1.5"),
                 h if h.is_empty() => format!("; use one of: {}", list()),
                 h => h,
             };
@@ -1172,14 +1565,59 @@ impl Object {
                 return Err(format!("the {kind} needs its radius too: {kind} r0.5 h{}", self.data["h"]));
             }
             "torus" if r.len() == 1 => return Err("a torus needs two radii, ring and tube: torus r1 0.2".into()),
-            "cube" if tall => {
+            "bush" if numbers(self.data.get("size")).len() < 2 && (tall || !r.is_empty()) => {
+                // `bush h1.2`, `bush r.6 h1`: round.
+                let high = self.data.remove("h").and_then(|h| h.as_f64());
+                let wide = r.first().map_or(1.1 * high.unwrap_or(1.0), |r| 2.0 * r);
+                self.data.remove("r");
+                self.data.insert("size".into(), json!([wide, wide, high.unwrap_or(0.9 * wide)]));
+            }
+            "rock" if numbers(self.data.get("size")).len() + usize::from(tall) < 3 => {
+                // `rock .5` or `rock r.25`: wider than high. What is given stays.
+                let size = numbers(self.data.get("size"));
+                let high = self.data.remove("h").and_then(|h| h.as_f64());
+                let wide = r.first().map(|r| 2.0 * r).or(size.first().copied()).or(high.map(|h| h / 0.62));
+                let Some(wide) = wide else {
+                    return Err("a rock needs its size: rock .5, or rock .6x.5x.35".into());
+                };
+                let deep = size.get(1).copied().unwrap_or(0.8 * wide);
+                self.data.remove("r");
+                self.data.insert("size".into(), json!([wide, deep, high.unwrap_or(0.62 * wide.min(1.25 * deep))]));
+            }
+            "ice" if numbers(self.data.get("size")).len() + usize::from(tall) < 3 => {
+                // `ice .04`: a cube.
+                let size = numbers(self.data.get("size"));
+                let high = self.data.remove("h").and_then(|h| h.as_f64());
+                let Some(wide) = r.first().map(|r| 2.0 * r).or(size.first().copied()).or(high) else {
+                    return Err("ice needs its size: ice .04, or ice .05x.04x.03".into());
+                };
+                self.data.remove("r");
+                let deep = size.get(1).copied().unwrap_or(wide);
+                self.data.insert("size".into(), json!([wide, deep, high.unwrap_or(wide.min(deep))]));
+            }
+            "bush" if !tall && numbers(self.data.get("size")).len() != 3 => {
+                return Err("a bush needs its size: bush h1.2, or bush 3x.6x1.1 for a hedge".into());
+            }
+            "cube" | "pillow" | "planks" | "book" | "room" | "bush" | "rock" | "ice" if tall => {
                 // `cube 4x2 h0.5`
                 let mut size = numbers(self.data.get("size"));
                 if size.len() != 2 {
-                    return Err("write all three sizes of a cube: cube 2x1x0.5".into());
+                    return Err(format!("write all three sizes: {kind} 2x1x0.5"));
                 }
                 size.extend(self.data.remove("h").and_then(|h| h.as_f64()));
                 self.data.insert("size".into(), json!(size));
+            }
+            "planks" if numbers(self.data.get("size")).len() < 2 => {
+                return Err("planks need the area they cover: planks 5x4, or 2x1x.04 with their thickness".into());
+            }
+            "fill" if !self.data.contains_key("depth") => {
+                return Err("fill needs how deep it is: Juice: fill .08 juice, indented under its glass".into());
+            }
+            "room" if numbers(self.data.get("size")).len() != 3 => {
+                return Err("a room needs its size inside, with its height: room 5x4x2.7".into());
+            }
+            "plant" | "branch" | "tree" if !tall => {
+                return Err(format!("the {kind} needs its height: {kind} h1.2"));
             }
             "hole" if r.is_empty() && numbers(self.data.get("size")).len() != 2 => {
                 return Err("a hole needs its radius, hole r0.1 at 1 0, or its size, hole 0.4x0.2 at 1 0".into());
@@ -1192,6 +1630,15 @@ impl Object {
             return Err(format!("{kind} needs its points, {n} numbers each: {kind} {}", sample[i]));
         }
 
+        if GROWN.iter().any(|g| g.0 == kind) {
+            let mut rng = Rng::new(&self.name, self.seed);
+            self.data.insert("seed".into(), json!(rng.between(0.0, 2e9) as u64));
+        }
+        if let Some((near, far)) = self.view {
+            let mut rng = Rng::new(&self.name, self.seed);
+            self.out.insert("view".into(), json!([near, far, rng.between(0.0, 2e9) as u64]));
+        }
+
         // Round shapes look round, unless the text asks for few sides.
         let round = matches!(kind, "sphere" | "icosphere" | "cylinder" | "cone" | "torus" | "lathe" | "leaf");
         // Their points say where they are; a prism's not along the way it goes.
@@ -1199,9 +1646,28 @@ impl Object {
             let along = ["x", "y", "z"].map(|a| kind == "prism" && self.direction().unwrap_or("z") == a);
             self.given = along.map(|a| !a);
         }
-        let bumpy = self.steps.iter().any(|s| matches!(s, Step::Plain(v) if v["op"] == "noise" || v["op"] == "puff"));
-        if !self.out.contains_key("smooth") && (round && !self.data.contains_key("sides") || !self.steps.is_empty()) {
+        let bumpy = self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Plain(v) if ["noise", "puff", "melt"].iter().any(|op| v["op"] == *op)));
+        // `sides 6` is a hexagon, `sides 64` a finer circle.
+        let corners = numbers(self.data.get("sides")).first().is_some_and(|n| *n < 24.0);
+        if !self.out.contains_key("smooth") && (round && !corners || !self.steps.is_empty()) {
             self.out.insert("shade".into(), json!(if bumpy { 60 } else { 30 }));
+        }
+        // A towel has short loops all around, unless the text says how long.
+        if kind == "towel" && !self.steps.iter().any(|s| matches!(s, Step::Plain(v) if v["op"] == "pile")) {
+            self.steps.push(Step::Plain(json!({ "op": "pile", "height": 0.0025, "around": true })));
+        }
+        let soft = match kind {
+            "pillow" | "plant" | "branch" | "tree" | "bush" | "rock" | "ice" | "spoon" | "fork" | "knife" => 180,
+            "napkin" | "towel" => 60,
+            "fill" => 40,
+            "book" => 30,
+            _ => 0,
+        };
+        if soft > 0 && !self.out.contains_key("smooth") {
+            self.out.insert("shade".into(), json!(soft));
         }
 
         if self.scatter.is_some() && self.ring.is_some() {
@@ -1244,21 +1710,25 @@ impl Object {
 
 /// One or two radii: a cone has bottom and top, a torus its ring and its tube.
 fn radius(o: &mut Object, v: f64, share: f64, c: &mut Cursor<'_>) -> Res<()> {
-    let most = if matches!(o.kind.as_str(), "cylinder" | "cone" | "torus") { 2 } else { 1 };
+    let most = match o.kind.as_str() {
+        "cylinder" | "cone" | "torus" => 2,
+        "tube" => usize::MAX,
+        _ => 1,
+    };
     let mut r: Vec<f64> =
         o.data.get("r").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
     r.push(v * share);
-    if r.len() < most {
-        r.extend(c.maybe().map(|v| v * share));
+    while r.len() < most {
+        let Some(v) = c.maybe() else { break };
+        r.push(v * share);
     }
     if r.len() > most || r.iter().any(|r| *r < 0.0) || r.iter().all(|r| *r == 0.0) {
         return Err(format!("a {} can't have these radii", o.kind));
     }
     match o.kind.as_str() {
-        "sphere" | "icosphere" | "circle" | "cylinder" | "cone" | "torus" | "hole" => {
-            o.data.insert("r".into(), json!(r))
-        }
-        "tube" => o.data.insert("radius".into(), json!(r[0])),
+        "sphere" | "icosphere" | "circle" | "cylinder" | "cone" | "torus" | "hole" | "branch" | "tree" | "bush"
+        | "rock" | "ice" => o.data.insert("r".into(), json!(r)),
+        "tube" => return thick(o, &r),
         "light" if o.data.get("light").is_some_and(|l| l == "area") => {
             o.data.insert("size".into(), json!([2.0 * r[0]]))
         }
@@ -1269,14 +1739,31 @@ fn radius(o: &mut Object, v: f64, share: f64, c: &mut Cursor<'_>) -> Res<()> {
     Ok(())
 }
 
+/// The radius of a pipe, or several from one end to the other.
+fn thick(o: &mut Object, r: &[f64]) -> Res<()> {
+    let most = r.iter().copied().fold(0.0, f64::max);
+    if most <= 0.0 || r.iter().any(|r| *r < 0.0) {
+        return Err("a tube can't have these radii".into());
+    }
+    o.data.insert("radius".into(), json!(most));
+    if r.len() > 1 {
+        if o.old {
+            return Err(KEPT.into());
+        }
+        o.data.insert("thick".into(), json!(r.iter().map(|r| r / most).collect::<Vec<_>>()));
+    }
+    Ok(())
+}
+
 fn height(o: &mut Object, v: f64) -> Res<()> {
     if v <= 0.0 {
         return Err("the height must be more than 0".into());
     }
     let key = match o.kind.as_str() {
         "prism" => "height",
-        "hole" => "depth",
-        "cylinder" | "cone" | "cube" => "h",
+        "hole" | "fill" => "depth",
+        "cylinder" | "cone" | "cube" | "pillow" | "planks" | "book" | "room" | "plant" | "branch" | "tree" | "bush"
+        | "rock" | "ice" => "h",
         _ if o.old => return Err(KEPT.into()),
         k => return Err(format!("'h' doesn't apply to a {k}")),
     };
@@ -1353,7 +1840,8 @@ fn turns(w: &str) -> Option<Value> {
 /// Adds a material written as a color.
 fn paint(o: &mut Object, w: &str) -> Res<()> {
     if has_surface(&o.kind) || o.kind == "copy" {
-        if let Some(m) = turns(w) {
+        if let Some(mut m) = turns(w) {
+            m["at"] = json!(o.loose.len());
             o.out.entry("mats").or_insert(json!([])).as_array_mut().expect("a list").push(m);
             return Ok(());
         }
@@ -1374,7 +1862,7 @@ fn paint(o: &mut Object, w: &str) -> Res<()> {
     if o.kind == "light" {
         o.data.insert("color".into(), json!(color));
     } else if has_surface(&o.kind) || o.kind == "copy" {
-        let m = json!({ "name": w.trim_start_matches('#'), "color": color });
+        let m = json!({ "name": w.trim_start_matches('#'), "color": color, "at": o.loose.len() });
         o.out.entry("mats").or_insert(json!([])).as_array_mut().expect("a list").push(m);
     } else {
         return Err(format!("a {} has no color", o.kind));
@@ -1382,45 +1870,218 @@ fn paint(o: &mut Object, w: &str) -> Res<()> {
     Ok(())
 }
 
-/// `metal rough .4` after a color, or alone for a gray one.
-fn look(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
-    let from = c.i - 1;
-    let of_look = |w: &&str| LOOKS.contains(w) || is_ready(w) || matches!(value(w), Ok(Val::Num(..) | Val::Color(_)));
-    while c.words.get(c.i).is_some_and(of_look) {
-        c.i += 1;
+/// A color by its name: `red`, or what something is made of, such as `brass` or `rubber`. Words that are materials of
+/// their own, such as `wood`, are not among them.
+fn color_name(w: &str) -> Option<&'static (&'static str, &'static str, f64, f64)> {
+    COLORS.iter().find(|c| c.0 == w).filter(|c| !LOOKS.contains(&c.0) && !is_ready(c.0))
+}
+
+/// `brass` and `rubber`, but not `red`: it shines in its own way.
+fn is_stuff(w: &str) -> bool {
+    color_name(w).is_some_and(|c| c.2 > 0.0 || c.3 != 0.5)
+}
+
+/// `#c33/#3a6`, `red/gold`, `oak/walnut`: what copies take in turn.
+fn is_list(w: &str) -> bool {
+    w.contains('/') && w.split('/').all(|p| hex(p).is_some() || color_name(p).is_some() || is_ready(p))
+}
+
+/// What the words of one material have said so far.
+#[derive(Clone, Default)]
+struct Said<'a> {
+    colored: bool,
+    made: bool,
+    stuff: bool,
+    patterned: bool,
+    words: Vec<&'a str>,
+}
+
+impl<'a> Said<'a> {
+    /// Whether the next word is about the same material too.
+    fn takes(&mut self, x: &'a str, next: Option<&&str>) -> bool {
+        let first = |seen: &mut bool| !std::mem::replace(seen, true);
+        let last = self.words.last().copied().unwrap_or("");
+        let glows = has_owner(&[&self.words[..], &[x]].concat(), self.words.len());
+        let takes = if hex(x).is_some() || glows && color_name(x).is_some() {
+            glows || first(&mut self.colored)
+        } else if is_pattern(x) {
+            first(&mut self.patterned)
+        } else if is_look(x) {
+            !self.words.contains(&x)
+        } else if is_ready(x) {
+            first(&mut self.made)
+        } else if is_stuff(x) {
+            // `brushed brass` is one material, and so is `gold velvet`, but not `oak brass`.
+            (!self.made || self.words.contains(&"brushed")) && first(&mut self.stuff)
+        } else if color_name(x).is_some() {
+            // In `leather black paper` it is the paper that is black.
+            let ahead = self.made && next.is_some_and(|y| is_ready(y) || is_stuff(y));
+            !ahead && first(&mut self.colored)
+        } else {
+            // `wood 2`, `rough .4`, `glow #fa5 3..9`
+            let glow = self.words.iter().rev().nth(1).is_some_and(|w| w.starts_with("glow") || is_pattern(w));
+            (is_look(last) || is_pattern(last) || is_ready(last) || glow) && matches!(value(x), Ok(Val::Num(..)))
+        };
+        self.words.push(x);
+        takes
     }
-    let text = c.words[from..c.i].join(" ");
-    let looks = settings(&text)?;
-    let ready = looks.iter().any(|l| l[0] == "ready");
-    if o.old && !ready && !o.out.contains_key("mats") {
-        return Err(format!("say it about the material: material NAME: {text}"));
-    }
-    let mats = o.out.entry("mats").or_insert(json!([])).as_array_mut().expect("a list");
-    let mut given = true;
-    if mats.last().is_none_or(|m| m.get("color").is_none() || m.get("looks").is_some()) {
-        given = false;
-        // Glass is clear, unless it gets a color.
-        let clear = looks.iter().any(|l| l[0] == "transmission");
-        let (name, color) = if clear { ("clear", "#ffffff") } else { ("gray", "#808080") };
-        let name = if ready || looks.iter().any(|l| l[0] == "color") { "" } else { name };
-        mats.push(json!({ "name": name, "color": hex(color) }));
-    }
-    let m = mats.last_mut().expect("just added");
-    let dress = |m: &mut Value| {
-        m["name"] = json!(format!("{} {text}", m["name"].as_str().unwrap_or("")).trim());
-        let mut looks = looks.clone();
-        let color = given.then(|| json!({ "color": m["color"] }));
-        if let Some((nodes, plain)) = textured(o.line, &mut looks, color) {
-            m["color"] = plain["color"]["color"].clone();
-            m["nodes"] = nodes;
-            m["plain"] = plain;
+}
+
+/// Whether these words are all about one material: `black leather rough .3`, `brushed brass`, `oak #c9b496 rough .3`, but
+/// not `leather paper` or `#333 leather #eee`. `colored` if there was a color before them; `after` is the word behind them.
+fn is_one(w: &[&str], colored: bool, after: Option<&&str>) -> bool {
+    let mut said = Said { colored, ..Said::default() };
+    (0..w.len()).all(|i| !w[i].contains('/') && said.takes(w[i], w.get(i + 1).or(after)))
+}
+
+/// What copies take in turn, if that is what these words are about. `oak/walnut rough .3` are two woods, both that rough,
+/// and `black/white leather` is leather in two colors. `oak rough .3/black leather` are whole phrases, and so are
+/// `oak/walnut #6b4a30/pine`: a color belongs to the wood beside it.
+fn in_turn(w: &[&str], colored: bool, after: Option<&&str>) -> Option<Vec<String>> {
+    let mut lists = (0..w.len()).filter(|i| w[*i].contains('/'));
+    let i = lists.next()?;
+    let color = |j: usize| j != i && !has_owner(w, j) && (hex(w[j]).is_some() || color_name(w[j]).is_some());
+    let whole = w[i].split('/').any(is_ready) && (0..w.len()).any(color);
+    if lists.next().is_none() && is_list(w[i]) && !whole {
+        let one = |part| {
+            let mut w = w.to_vec();
+            w[i] = part;
+            is_one(&w, colored, after).then(|| w.join(" "))
+        };
+        if let Some(each) = w[i].split('/').map(one).collect() {
+            return Some(each);
         }
-        m["looks"] = json!(looks);
-    };
-    for t in m.get_mut("turns").and_then(Value::as_array_mut).into_iter().flatten() {
-        dress(t);
     }
-    dress(m);
+    let text = w.join(" ");
+    let each: Vec<_> = text.split('/').map(words).collect();
+    let fits = |(i, w): (usize, &Vec<&str>)| {
+        !w.is_empty() && is_one(w, colored && i == 0, after.filter(|_| i + 1 == each.len()))
+    };
+    each.iter().enumerate().all(fits).then(|| each.iter().map(|w| w.join(" ")).collect())
+}
+
+/// How many of these words are about one material, or about those that copies take in turn. `colored` if there was a
+/// color before them.
+fn one_material(w: &[&str], colored: bool) -> usize {
+    let fits = |n: &usize| {
+        let (w, after) = (&w[..*n], w.get(*n));
+        is_one(w, colored, after) || in_turn(w, colored, after).is_some()
+    };
+    (1..=w.len()).take_while(fits).last().unwrap_or(0)
+}
+
+/// The words for a material with codes for the names of colors: `black leather`, `brushed brass`, `gold rough .2`.
+/// How gold shines comes first, so that a roughness that is written counts.
+fn coded(text: &str) -> String {
+    let text = &poured(text);
+    let all = words(text);
+    let glows = |i: usize| has_owner(&all, i);
+    let named: Vec<usize> = (0..all.len()).filter(|i| !glows(*i) && color_name(all[*i]).is_some()).collect();
+    let (stuff, pure): (Vec<usize>, Vec<usize>) = named.iter().copied().partition(|i| is_stuff(all[*i]));
+    if pure.len() > 1 || stuff.len() > 1 {
+        return text.to_string();
+    }
+    let code = (0..all.len()).any(|i| all[i].starts_with('#') && !glows(i));
+    let shown = pure.first().or(stuff.first()).filter(|_| !code);
+    let mut out = Vec::new();
+    if let Some(c) = stuff.first().and_then(|i| color_name(all[*i])) {
+        if !all.iter().any(|w| is_ready(w) || *w == "glass") {
+            out.push(format!("metallic {} rough {}", c.2, c.3));
+        }
+    }
+    for (i, w) in all.iter().enumerate() {
+        match color_name(w) {
+            Some(c) if glows(i) || Some(&i) == shown => out.push(c.1.to_string()),
+            Some(_) => {}
+            None if AGED.contains(w) => out.push("worn".into()),
+            None if *w == "frosted" && all.iter().any(|w| w.starts_with("rough")) => {}
+            None if *w == "frosted" => out.push("rough .35".into()),
+            None if *w == "clear" && all.get(i + 1) == Some(&"glass") => {}
+            None => out.push(w.to_string()),
+        }
+    }
+    out.join(" ")
+}
+
+/// A material from the words for it, or one for each of `oak/walnut rough .3`.
+fn mix(line: usize, text: &str) -> Res<Value> {
+    let all = words(text);
+    if all.iter().any(|w| w.contains('/')) {
+        let each = in_turn(&all, false, None).unwrap_or_else(|| text.split('/').map(|t| t.trim().into()).collect());
+        let made: Vec<_> = each.iter().map(|t| mix(line, t)).collect();
+        // `oak/#333 bump 2` means the oak: a plain color has no texture that could be deeper.
+        let deep = made.iter().any(|m| m.is_ok());
+        let each = made.into_iter().zip(&each).map(|(m, t)| match (m, without_bump(t)) {
+            (Err(_), Some(t)) if deep => mix(line, &t),
+            (m, _) => m,
+        });
+        let each = each.collect::<Res<Vec<_>>>()?;
+        return Ok(json!({ "name": text, "color": each[0]["color"], "looks": [], "turns": each }));
+    }
+    // Names that stand for something else if the text has materials of these names.
+    let used: Vec<&str> = all.iter().copied().filter(|w| color_name(w).is_some() || is_ready(w)).collect();
+    let name = text.strip_prefix('#').unwrap_or(text);
+    let mut looks = settings(&coded(text))?;
+    if let Some((nodes, plain)) = textured(line, &mut looks, None) {
+        let color = plain["color"]["color"].clone();
+        return Ok(json!({
+            "name": name, "color": color, "looks": looks, "nodes": nodes, "plain": plain, "used": used,
+        }));
+    }
+    has_texture(&looks)?;
+    let color = looks.iter().position(|l| l[0] == "color").map(|i| looks.remove(i)[1][0]["color"].clone());
+    let is = |what: &str| looks.iter().any(|l| l[0] == what);
+    // Glass is clear, unless it gets a color.
+    let (before, own) = match () {
+        _ if color.is_some() => ("", "#808080"),
+        _ if is("transmission") => ("clear ", "#ffffff"),
+        _ if is("metal") || is("metallic") => ("", "#a8abb0"),
+        _ => ("gray ", "#808080"),
+    };
+    let color = color.unwrap_or_else(|| json!(hex(own)));
+    Ok(json!({ "name": format!("{before}{name}"), "color": color, "looks": looks, "used": used }))
+}
+
+/// A material that waits for how its color looks.
+fn is_bare(m: &Value) -> bool {
+    m.get("color").is_some() && m.get("looks").is_none()
+}
+
+/// The next `n` words and this one, which are about a material: `metal rough .4` after a color, or `black leather`.
+fn look(o: &mut Object, c: &mut Cursor<'_>, n: usize) -> Res<()> {
+    let from = c.i - 1;
+    c.i = from + n;
+    let mut text = c.words[from..c.i].join(" ");
+    let mats = o.out.entry("mats").or_insert(json!([])).as_array_mut().expect("a list");
+    let mut after = None;
+    let mut at = None;
+    if mats.last().is_some_and(is_bare) {
+        let color = mats.pop().expect("there is one");
+        at = color.get("at").cloned();
+        let mark = if color.get("turns").is_some() { "" } else { "#" };
+        text = format!("{mark}{} {text}", color["name"].as_str().unwrap_or(""));
+    } else if words(&text).iter().all(|w| is_look(w) || is_pattern(w) || matches!(value(w), Ok(Val::Num(..)))) {
+        if o.old {
+            return Err(format!("say it about the material: material NAME: {text}"));
+        }
+        if mats.last().is_some_and(|m| m.get("turns").is_some()) {
+            return Err(format!(
+                "'{text}' can't follow materials that are taken in turn by name; write it in their lines"
+            ));
+        }
+        match o.loose.last().filter(|_| mats.is_empty()) {
+            Some(w) if color_name(w).is_some() || is_ready(w) || is_list(w) => {
+                text = format!("{w} {text}");
+                o.loose.pop();
+            }
+            // `Wall rough .3`
+            w => after = w.map(|w| json!([w, text])),
+        }
+    }
+    let mut m = mix(o.line, &text)?;
+    m["after"] = json!(after);
+    m["at"] = at.unwrap_or_else(|| json!(o.loose.len()));
+    mats.push(m);
     Ok(())
 }
 
@@ -1433,6 +2094,27 @@ fn short_word(o: &mut Object, w: &str, c: &mut Cursor<'_>) -> Res<bool> {
     }
     if let Some(v) = w.strip_suffix('W').and_then(plain_number).filter(|_| o.kind == "light") {
         o.data.insert("strength".into(), json!(v));
+        return Ok(true);
+    }
+    if let Some(Ok(Val::Dims(first))) = w.strip_prefix('r').filter(|_| o.kind == "tube").map(value) {
+        // `r.004x.001,.012x.002`: flat, half its width and half its height at each place.
+        let mut r = vec![first];
+        loop {
+            match c.peek() {
+                Some(Val::Dims(d)) => r.push(d),
+                Some(Val::Num(Num::Fixed(v), _)) => r.push(vec![v, v]), // round here
+                _ => break,
+            }
+            c.next();
+        }
+        if r.iter().any(|r| r.len() != 2 || r[0] <= 0.0 || r[1] <= 0.0) {
+            return Err("a flat tube needs half its width and half its height: r.004x.001".into());
+        }
+        if r.len() == 1 {
+            r.push(r[0].clone());
+        }
+        thick(o, &r.iter().map(|r| r[0]).collect::<Vec<_>>())?;
+        o.data.insert("flat".into(), json!(r.iter().map(|r| r[1] / r[0]).collect::<Vec<_>>()));
         return Ok(true);
     }
     if let Some((k, v)) = lettered(w) {
@@ -1452,7 +2134,7 @@ fn short_word(o: &mut Object, w: &str, c: &mut Cursor<'_>) -> Res<bool> {
             o.given[i] = true;
             return Ok(true);
         }
-        if !TURNED.contains(&o.kind.as_str()) {
+        if !TURNED.contains(&o.kind.as_str()) && o.kind != "planks" {
             return Err(format!("'{w}' needs a number here, or use rot to turn a {}", o.kind));
         }
         o.data.insert("axis".into(), json!(["x", "y", "z"][i]));
@@ -1469,7 +2151,11 @@ fn short_word(o: &mut Object, w: &str, c: &mut Cursor<'_>) -> Res<bool> {
         return Ok(true);
     }
     if w.starts_with('#') {
-        paint(o, w)?;
+        // `#eee/rough .2 #c33`: whole phrases that start with a color.
+        match surface_words(o, &c.words[c.i - 1..], false) {
+            n if n > 0 && w.contains('/') && turns(w).is_none() => look(o, c, n)?,
+            _ => paint(o, w)?,
+        }
         return Ok(true);
     }
     let per_point = POINTED.iter().find(|p| p.0 == o.kind).map(|p| p.1);
@@ -1496,6 +2182,14 @@ fn short_word(o: &mut Object, w: &str, c: &mut Cursor<'_>) -> Res<bool> {
                         _ => points.push((vec![v], false)),
                     },
                     (_, Some(l)) if l.len() == n => points.push((l, true)),
+                    _ if matches!(v, Val::Num(Num::Sides(..), _))
+                        || v.nums().is_some_and(|l| l.iter().any(|n| matches!(n, Num::Sides(..)))) =>
+                    {
+                        return Err(format!(
+                            "± works in at, not in the points of a {}; write one for each side, or one and | mirror y",
+                            o.kind
+                        ));
+                    }
                     _ => break,
                 }
                 c.next();
@@ -1514,12 +2208,20 @@ fn short_word(o: &mut Object, w: &str, c: &mut Cursor<'_>) -> Res<bool> {
             }
         }
         (Val::Num(Num::Fixed(v), _), None) => match o.kind.as_str() {
-            "cube" | "plane" | "monkey" | "text" if !o.data.contains_key("size") => {
+            "cube" | "plane" | "monkey" | "text" | "pillow" | "rock" | "ice" | "spoon" | "fork" | "knife"
+            | "napkin" | "towel"
+                if !o.data.contains_key("size") =>
+            {
                 c.i -= 1;
                 size(o, c)?;
             }
             "light" if !o.data.contains_key("strength") => {
                 o.data.insert("strength".into(), json!(v));
+            }
+            "fill" if !o.data.contains_key("depth") => height(o, v)?,
+            "torus" if !o.data.contains_key("radius") => radius(o, v, 1.0, c)?,
+            "cylinder" | "cone" if !o.data.contains_key("radius") => {
+                return Err(format!("is {w} the radius or the width? Write r{w} or d{w}, and h.5 for the height"));
             }
             "camera" if !o.data.contains_key("lens") => {
                 o.data.insert("lens".into(), json!(v));
@@ -1550,6 +2252,31 @@ fn size(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
 }
 
 /// `rot 30` and `rot z 30` turn about Z, `rot x 90 z 30` about both, `rot 90 0 30` is x y z.
+/// The X, Y and Z angles of a part that is turned by `own` first and then by its place in a ring.
+fn turned_after(own: [f64; 3], ring: [f64; 3]) -> [f64; 3] {
+    if own == [0.0; 3] || ring[0] == 0.0 && ring[1] == 0.0 {
+        return [0, 1, 2].map(|i| own[i] + ring[i]);
+    }
+    let matrix = |r: [f64; 3]| {
+        let [(sx, cx), (sy, cy), (sz, cz)] = r.map(|a| a.to_radians().sin_cos());
+        [
+            [cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz],
+            [cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz],
+            [-sy, sx * cy, cx * cy],
+        ]
+    };
+    let (a, b) = (matrix(ring), matrix(own));
+    let m = |i: usize, j: usize| (0..3).map(|k| a[i][k] * b[k][j]).sum::<f64>();
+    let flat = m(0, 0).hypot(m(1, 0));
+    let y = (-m(2, 0)).atan2(flat);
+    let found = if flat > 1e-9 {
+        [m(2, 1).atan2(m(2, 2)), y, m(1, 0).atan2(m(0, 0))]
+    } else {
+        [(-m(1, 2)).atan2(m(1, 1)), y, 0.0]
+    };
+    found.map(f64::to_degrees)
+}
+
 fn rotation(c: &mut Cursor<'_>) -> Res<Vec<Num>> {
     let mut r = vec![Num::Fixed(0.0); 3];
     let mut named = false;
@@ -1575,6 +2302,24 @@ fn rotation(c: &mut Cursor<'_>) -> Res<Vec<Num>> {
     Ok(r)
 }
 
+/// How many of the next words are about a material that has no name. `after_name` if the word before may belong to the
+/// name of one.
+fn surface_words(o: &Object, w: &[&str], after_name: bool) -> usize {
+    if !has_surface(&o.kind) && o.kind != "copy" {
+        return 0;
+    }
+    let bare = o.out.get("mats").and_then(Value::as_array).and_then(|m| m.last()).is_some_and(is_bare);
+    match one_material(w, bare) {
+        // `wood` or `red` alone may be the name of a material.
+        1 if bare && (w[0].contains('/') || is_look(w[0]) || is_ready(w[0]) || is_stuff(w[0])) => 1,
+        1 if (is_look(w[0]) || is_pattern(w[0])) && w[0] != "metal" => 1,
+        1 => 0,
+        // `Dark red leather` may be a name.
+        _ if after_name && (color_name(w[0]).is_some() || is_list(w[0])) => 0,
+        n => n,
+    }
+}
+
 /// The words of a shape: `cube 2x1x0.5 at 0 0 1 rot 30 x4 ring 2 Wood`.
 fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
     let is_mesh = MESHES.contains(&o.kind.as_str());
@@ -1584,6 +2329,9 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
         if short_word(o, w, c)? {
             continue;
         }
+        let before = o.loose.last().filter(|_| last_loose == c.i - 1);
+        let after_name = before.is_some_and(|w| color_name(w).is_none() && !is_ready(w));
+        let surface = surface_words(o, &c.words[c.i - 1..], after_name);
         match w {
             "at" | "pos" | "position" | "loc" | "location" => {
                 o.at = c.vec("at")?;
@@ -1664,6 +2412,20 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
             }
             "centered" | "centred" => o.centered = true,
             "ring" => o.ring = Some(c.num("ring")?),
+            "scatter" if c.words.get(c.i) == Some(&"view") => {
+                c.next();
+                let v = c.val("view")?;
+                let (a, b) = match v {
+                    Val::Num(Num::Range(a, b), _) => (a.min(b), a.max(b)),
+                    v => v.fixed().map(|d| (d, d)).ok_or("write how far from the camera: scatter view 2..5")?,
+                };
+                if a <= 0.0 {
+                    return Err("'scatter view' needs a distance from the camera of more than 0".into());
+                }
+                // Where that is only Blender knows, after the camera is in its place.
+                o.view = Some((a, b));
+                o.scatter = Some(vec![0.0]);
+            }
             "scatter" => {
                 let d = match c.val("scatter")? {
                     Val::Dims(d) => Some(d),
@@ -1671,7 +2433,41 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
                 };
                 o.scatter = Some(d.ok_or("'scatter' needs an area, like 20x20")?);
             }
+            // Between boards, or between scattered copies.
+            "gap" | "wide" | "long" if o.kind == "planks" && !(w == "gap" && o.scatter.is_some()) => {
+                let v = c.num(w)?;
+                if v < 0.0 || w == "wide" && v == 0.0 {
+                    return Err(format!("'{w}' can't be {v}"));
+                }
+                o.data.insert(w.into(), json!(v));
+            }
+            "leaves" if matches!(o.kind.as_str(), "plant" | "tree" | "bush") => {
+                let v = c.num(w)?;
+                if !(0.0..=100_000.0).contains(&v) {
+                    return Err("'leaves' takes 0 to 100000".into());
+                }
+                o.data.insert(w.into(), json!(v));
+            }
+            "wall" | "skirt" if o.kind == "room" => {
+                let v = c.num(w)?;
+                if !(0.0..=10.0).contains(&v) || w == "wall" && v == 0.0 {
+                    return Err(format!("'{w}' can't be {v}"));
+                }
+                o.data.insert(w.into(), json!(v));
+            }
+            _ if o.kind == "plant" && HOUSE_PLANTS.iter().any(|p| p.0 == w || p.1.contains(&w)) => {
+                let sort = HOUSE_PLANTS.iter().find(|p| p.0 == w || p.1.contains(&w)).map(|p| p.0);
+                o.data.insert("sort".into(), json!(sort));
+            }
+            "stems" if o.kind == "plant" => {
+                let v = c.num(w)?;
+                if !(1.0..=200.0).contains(&v) {
+                    return Err("'stems' takes 1 to 200".into());
+                }
+                o.data.insert(w.into(), json!(v));
+            }
             "gap" => o.gap = c.num("gap")?,
+            "clear" if ["glass", "water", "ice"].iter().any(|w| c.words.get(c.i) == Some(w)) => {}
             "clear" => o.clear = c.num("clear")?,
             "seed" => o.seed = c.num("seed")? as u64,
             "instancing" if o.kind == "empty" => {
@@ -1742,7 +2538,15 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
             "flat" if has_surface(&o.kind) => {
                 o.out.insert("smooth".into(), json!(0));
             }
-            "strength" | "cone" | "blend" if o.kind == "light" => {
+            "angle" if o.data.get("light").is_some_and(|l| l == "spot") => {
+                let v = c.num(w)?;
+                o.data.insert("cone".into(), json!(v));
+            }
+            "angle" if o.data.get("light").is_some_and(|l| l == "sun") || o.old && o.kind == "light" => {
+                let v = c.num(w)?;
+                o.data.insert("size".into(), json!([v]));
+            }
+            "strength" | "cone" | "blend" | "spread" if o.kind == "light" => {
                 let v = c.num(w)?;
                 o.data.insert(w.into(), json!(v));
             }
@@ -1759,30 +2563,7 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
                 paint(o, v)?;
             }
             "color" if matches!(c.peek(), Some(Val::Word(_))) && (has_surface(&o.kind) || o.kind == "light") => {}
-            // `wood` alone may be the name of a material.
-            _ if is_ready(w)
-                && (has_surface(&o.kind) || o.kind == "copy")
-                && (o
-                    .out
-                    .get("mats")
-                    .and_then(Value::as_array)
-                    .and_then(|m| m.last())
-                    .is_some_and(|m| m.get("looks").is_none())
-                    || c.words.get(c.i).is_some_and(|n| {
-                        LOOKS.contains(n) || matches!(value(n), Ok(Val::Num(..) | Val::Color(_)))
-                    })) =>
-            {
-                look(o, c)?;
-            }
-            // `glass` alone may be the name of a material.
-            _ if LOOKS.contains(&w)
-                && (has_surface(&o.kind) || o.kind == "copy")
-                && (w != "metal"
-                    || o.out.contains_key("mats")
-                    || matches!(c.peek(), Some(Val::Num(..) | Val::Color(_)))) =>
-            {
-                look(o, c)?;
-            }
+            _ if surface > 0 => look(o, c, surface)?,
             "mat" | "material" if has_surface(&o.kind) || o.kind == "copy" => {
                 let n = c.name("material")?;
                 o.loose.push(n);
@@ -1798,12 +2579,28 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
                 let v = c.num("lens")?;
                 o.data.insert("lens".into(), json!(v));
             }
+            "shift" if o.kind == "camera" => {
+                let v = [c.num("shift")?, c.maybe().unwrap_or(0.0)];
+                o.data.insert("shift".into(), json!(v));
+            }
+            "blades" if o.kind == "camera" => {
+                let v = c.num("blades")?;
+                o.data.insert("blades".into(), json!(v));
+            }
             "clip" if o.kind == "camera" => {
                 let v = [c.num("clip")?, c.num("clip")?];
                 o.data.insert("clip".into(), json!(v));
             }
             "dof" if o.kind == "camera" => {
-                // `dof Hero 1.8`: focus object and f-stop.
+                // `dof Hero 1.8`: what is sharp and the f-stop, or `dof .8 1.8`: how far away that is.
+                if let Some(Val::Num(Num::Fixed(far), _)) = c.peek() {
+                    c.next();
+                    let stop = c.maybe().filter(|_| far > 0.0).ok_or_else(|| {
+                        format!("dof needs what is sharp, dof Name {far}, or how far away that is, dof 1.2 {far}")
+                    })?;
+                    o.data.insert("dof".into(), json!([far, stop]));
+                    continue;
+                }
                 let n = c.name("dof")?;
                 o.refs.push(("dof", n.clone()));
                 let stop = c.maybe().unwrap_or(2.8);
@@ -1865,7 +2662,7 @@ fn object_words(o: &mut Object, c: &mut Cursor<'_>) -> Res<()> {
                     _ => {
                         let before = o.loose.last().filter(|_| last_loose == c.i.wrapping_sub(1));
                         let hints = before.into_iter().flat_map(|b| b.split(' '));
-                        let mut hints = hints.map(|b| (b, did_you_mean(b, all_words())));
+                        let mut hints = hints.map(|b| (b, did_you_mean(b, known_words())));
                         return Err(match hints.find(|h| !h.1.is_empty()) {
                             Some((b, hint)) => format!("unknown word '{b}'{hint}"),
                             None => format!("'{w}' has no word before it saying what it is (at, size, rot, ...)"),
@@ -1949,6 +2746,61 @@ fn object_step(o: &mut Object, word: &str, rest: &str) -> Res<bool> {
                 return Err(format!("puff can't use '{w}'; write how far the sides swell out: puff .03"));
             }
             o.steps.push(Step::Plain(json!({ "op": "puff", "height": high })));
+            return Ok(true);
+        }
+        "melt" => {
+            let radius = c.num(word)?;
+            if let Some(w) = c.next().or((radius <= 0.0).then_some("0")) {
+                return Err(format!(
+                    "melt can't use '{w}'; write how round the corners between the parts get: melt .004"
+                ));
+            }
+            o.steps.push(Step::Plain(json!({ "op": "melt", "radius": radius })));
+            return Ok(true);
+        }
+        "flute" | "flutes" | "grooves" => {
+            let (mut nums, mut ends) = (Vec::new(), [None, None]);
+            while let Some(w) = c.next() {
+                match w {
+                    "from" => ends[0] = Some(c.num(w)?),
+                    "to" => ends[1] = Some(c.num(w)?),
+                    _ => nums.push(plain_number(w).or(lettered(w).map(|l| l.1)).ok_or_else(|| {
+                        format!("flute can't use '{w}'; write how many and how deep: flute 32 .0014 from .006 to .047")
+                    })?),
+                }
+            }
+            let [n, deep] = nums[..] else {
+                return Err("flute needs how many grooves and how deep they are: flute 24 .02".into());
+            };
+            if !(3.0..=400.0).contains(&n) || n.fract() != 0.0 || deep == 0.0 {
+                return Err("flute takes 3 to 400 grooves, and a depth, which is negative for ribs".into());
+            }
+            let round = matches!(o.kind.as_str(), "lathe" | "cylinder" | "cone" | "sphere");
+            if round && !o.data.contains_key("sides") {
+                o.data.insert("sides".into(), json!([n * if n > 100.0 { 8.0 } else { 16.0 }]));
+                o.out.entry("shade").or_insert(json!(50));
+            }
+            o.steps.push(Step::Plain(
+                json!({ "op": "flute", "count": n as u32, "depth": deep, "from": ends[0], "to": ends[1] }),
+            ));
+            return Ok(true);
+        }
+        "wrap" => {
+            let r = c.num("wrap")?;
+            if let Some(w) = c.next().or((r == 0.0).then_some("0")) {
+                return Err(format!(
+                    "wrap can't use '{w}'; write the radius of what it goes around, whose axis is that far behind it: wrap .04"
+                ));
+            }
+            o.steps.push(Step::Plain(json!({ "op": "wrap", "radius": r })));
+            return Ok(true);
+        }
+        "pile" | "fur" | "hair" => {
+            let long = c.num(word)?;
+            if let Some(w) = c.next().or((long <= 0.0).then_some("0")) {
+                return Err(format!("{word} can't use '{w}'; write how long the hairs are: {word} .015"));
+            }
+            o.steps.push(Step::Plain(json!({ "op": "pile", "height": long, "around": word != "pile" })));
             return Ok(true);
         }
         "noise" => {
@@ -2102,18 +2954,27 @@ fn object_section(o: &mut Object, s: &str) -> Res<()> {
         }
         "parent" => o.parent = Some(name_of(rest.strip_prefix("object:").unwrap_or(rest))?),
         "props" | "set" => {
-            let mut m = Map::new();
-            for p in split_top(rest, ',') {
-                let (k, v) = p.split_once('=').ok_or_else(|| format!("'{word}' needs name=value, not '{p}'"))?;
-                m.insert(name_of(k)?, value(v)?.json()?);
-            }
-            o.out.insert(word.into(), json!(m));
+            let given = named_values(word, rest)?;
+            o.out.insert(word.into(), json!(given));
         }
         "keys" => {
             let k = keys(rest)?;
             o.out.insert("keys".into(), k);
         }
-        _ if object_step(o, word, rest)? => {}
+        _ if object_step(o, word, rest).map_err(|e| {
+            // `| bevel .01 #c22`: what it is made of belongs to the shape.
+            let mut after = words(rest).into_iter().skip(1);
+            let simple = !["add", "cut", "keep", "hole"].contains(&word);
+            match after.find(|w| simple && (w.starts_with('#') || is_ready(w) || is_look(w))) {
+                Some(w) if e.contains(&format!("'{w}'")) => {
+                    format!(
+                        "what it is made of goes before the first |, with the shape: {} ... {w} | {word} ...",
+                        o.kind
+                    )
+                }
+                _ => e,
+            }
+        })? => {}
         _ => {
             let text = tidy(s);
             let mut c = Cursor::new(&text);
@@ -2155,6 +3016,15 @@ fn object_section(o: &mut Object, s: &str) -> Res<()> {
                         || lettered(first).is_some()
                         || named_color(first).is_some();
                     if !shape_word {
+                        if word == "fill" {
+                            let hint = "under it, indented: Juice: fill .08 juice";
+                            return Err(format!("what fills it goes on a line of its own {hint}"));
+                        }
+                        if kind_of(word).is_some() {
+                            return Err(format!(
+                                "'{word}' after '|' needs to be a step, like add {word} ...; or give it a line of its own"
+                            ));
+                        }
                         let known = || STEPS.iter().chain(SECTIONS).copied();
                         let mut hint = did_you_mean(word, known());
                         if hint.is_empty() {
@@ -2406,8 +3276,9 @@ impl Object {
                         }
                         rot[i] = 0.0;
                     }
-                    rot[i] += turn[i] + self.turned[i];
+                    rot[i] += self.turned[i];
                 }
+                rot = turned_after(rot, turn);
                 if shape_scale {
                     if first {
                         out.scale = clean(scale);
@@ -2495,7 +3366,42 @@ impl Object {
     }
 
     /// Finds the materials that loose words stand for: one from the text, or a color by name.
-    fn paint(&mut self, mats: &[&str], broken: &HashSet<String>, wrong: &mut Vec<String>) {
+    fn paint(&mut self, mats: &[&str], text: &HashSet<&str>, broken: &HashSet<String>, wrong: &mut Vec<String>) {
+        let line = self.line;
+        let mixed = self.out.get_mut("mats").into_iter().chain(self.steps.iter_mut().filter_map(|s| match s {
+            Step::With(_, t) => t.out.get_mut("mats"),
+            Step::Plain(_) => None,
+        }));
+        let mixed = mixed.filter_map(Value::as_array_mut).flatten().flat_map(|m| {
+            // Each of those that copies take in turn, or the one.
+            let turns = m.get("turns").is_some_and(Value::is_array);
+            if turns {
+                m["turns"].as_array_mut().into_iter().flatten().collect()
+            } else {
+                vec![m]
+            }
+        });
+        for m in mixed {
+            // `black leather` is also what a material of the text or of the file may be called.
+            if let Some(n) = m["name"].as_str().filter(|n| m.get("used").is_some() && mats.contains(n)) {
+                *m = json!({ "name": n });
+                continue;
+            }
+            let used = m["used"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let after = m["after"].as_array().and_then(|a| Some((a[0].as_str()?, a[1].as_str()?)));
+            if let Some(w) = used.into_iter().find(|w| text.contains(w)) {
+                wrong.push(format!(
+                    "'{w}' is a material with its own line here; add to that line what is different, or give it another name"
+                ));
+            } else if let Some((name, looks)) = after.filter(|a| a.0.split('/').any(|n| mats.contains(&n))) {
+                wrong.push(format!("'{name}' is a material with its own line; write '{looks}' there"));
+            }
+            if let Some(m) = m.as_object_mut() {
+                m.remove("used");
+                m.remove("after");
+            }
+        }
+        let plant = self.kind == "plant";
         let mut find = |words: Vec<String>| -> Vec<Value> {
             let known = |w: &str| {
                 let w = w.strip_prefix('#').unwrap_or(w);
@@ -2518,16 +3424,29 @@ impl Object {
                     out.push(json!({ "name": w, "turns": each }));
                     continue;
                 }
+                // `Black Leather`, if there is no material of that name
+                let low = w.to_lowercase();
+                let parts = self::words(&low);
+                if parts.len() > 1 && one_material(&parts, false) == parts.len() {
+                    if let Ok(mut m) = mix(line, &low) {
+                        m.as_object_mut().into_iter().for_each(|m| drop(m.remove("used")));
+                        out.push(m);
+                        continue;
+                    }
+                }
                 for w in w.split(if in_turn { '/' } else { ' ' }) {
                     match color(w).filter(|_| in_turn).or_else(|| known(w)) {
                         Some(m) => out.push(m),
                         None if w.starts_with('#') => wrong.push(bad_color(w)),
                         None => {
-                            let mut hint = did_you_mean(w, mats.iter().copied().chain(all_words()));
+                            let mut hint = did_you_mean(w, mats.iter().copied().chain(known_words()));
                             if hint.is_empty() && w.starts_with(char::is_uppercase) {
                                 hint = format!(
                                     "; if it is a material, it needs its own line: material {w}: #8a5a2b rough .5"
                                 );
+                            }
+                            if hint.is_empty() && plant {
+                                hint = "; it can be fig, monstera, palm, snake or olive, or have no name".into();
                             }
                             wrong.push(format!("unknown word '{w}'{hint}"));
                         }
@@ -2536,13 +3455,46 @@ impl Object {
             }
             out
         };
-        let mut slots = find(std::mem::take(&mut self.loose));
-        slots.extend(self.out.get("mats").and_then(Value::as_array).cloned().unwrap_or_default());
+        // In the order in which they were written.
+        let loose = std::mem::take(&mut self.loose);
+        let mut rest = self.out.get("mats").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut slots = Vec::new();
+        for i in 0..=loose.len() {
+            rest.retain_mut(|m| {
+                let here = m["at"].as_u64().map_or(i == loose.len(), |at| at as usize <= i);
+                if here {
+                    m.as_object_mut().into_iter().for_each(|m| drop(m.remove("at")));
+                    slots.push(m.take());
+                }
+                !here
+            });
+            slots.extend(loose.get(i).map(|w| find(vec![w.clone()])).unwrap_or_default());
+        }
+        let sort = HOUSE_PLANTS.iter().find(|p| self.data.get("sort").is_some_and(|s| s == p.0)).map(|p| p.2);
+        if let Some(own) = sort.or(GROWN.iter().find(|g| g.0 == self.kind && !self.old).map(|g| g.1)) {
+            slots.extend(own.iter().skip(slots.len()).filter_map(|w| own_material(w)));
+        }
+        // The water of a pond is dark. In a glass it is clear, or has the color that was given.
+        if let ("fill", Some(m)) = (self.kind.as_str(), slots.first_mut()) {
+            let name = m["name"].as_str().unwrap_or("").to_string();
+            let clear = match name.strip_prefix("water") {
+                Some("") => own_material("clear water"),
+                Some(more) if more.starts_with(' ') => mix(0, &format!("glass 1.33 rough 0{more}")).ok(),
+                _ => None,
+            };
+            if let Some(mut clear) = clear {
+                if name != "water" {
+                    clear["name"] = json!(name);
+                }
+                *m = clear;
+            }
+        }
         for s in &mut self.steps {
             let Step::With(_, t) = s else { continue };
             let own = find(std::mem::take(&mut t.loose));
             let own = own.into_iter().chain(t.out.get("mats").and_then(Value::as_array).cloned().unwrap_or_default());
-            if let Some(m) = own.last() {
+            if let Some(mut m) = own.last() {
+                m.as_object_mut().into_iter().for_each(|m| drop(m.remove("at")));
                 if slots.is_empty() {
                     slots.push(Value::Null); // the first shape has none
                 }
@@ -2558,8 +3510,14 @@ impl Object {
         if let Some(n) = slots.iter().filter_map(list).map(|t| t.len()).max() {
             let pick = |i: usize| slots.iter().map(|m| list(m).map_or(m.clone(), |t| t[i % t.len()].clone())).collect();
             let all: Vec<Vec<Value>> = (0..n).map(pick).collect();
-            slots = all[0].clone();
-            self.out.insert("turns".into(), json!(all));
+            if self.kind == "planks" && self.counts.is_empty() && slots.len() == 1 {
+                // The boards of one floor are of several woods.
+                slots = all.into_iter().flatten().collect();
+                self.data.insert("woods".into(), json!(slots.len()));
+            } else {
+                slots = all[0].clone();
+                self.out.insert("turns".into(), json!(all));
+            }
         }
         if !slots.is_empty() {
             self.out.insert("mats".into(), json!(slots));
@@ -2605,7 +3563,8 @@ fn take_tag(s: &mut &str, tag: &str) -> bool {
 }
 
 /// `Name: Type(SETTING)[datablock] "label" (muted) | Input=1, Input<-Other.Socket`
-fn node(line: usize, text: &str, names: &[String]) -> Res<Value> {
+/// `there`: the tree is in the file that is changed, with nodes that only Blender knows.
+fn node(line: usize, text: &str, names: &[String], there: bool) -> Res<Value> {
     let i = find_top(text, ":").ok_or("expected 'Name: NodeType(SETTINGS) | Input=value, Input<-Node.Output'")?;
     let name = name_of(&text[..i])?;
     let body = text[i + 1..].trim();
@@ -2664,7 +3623,7 @@ fn node(line: usize, text: &str, names: &[String]) -> Res<Value> {
         }
         head = head[..b].trim_end();
     }
-    if head.is_empty() {
+    if head.is_empty() && !there {
         return Err("the node has no type; write 'Name: NodeType | ...'".into());
     }
     let mut ins = Vec::new();
@@ -2673,7 +3632,14 @@ fn node(line: usize, text: &str, names: &[String]) -> Res<Value> {
         if let Some(a) = find_top(part, "<-") {
             let muted = take_tag(&mut part, "(muted)");
             let (key, index) = socket_key(&part[..a])?;
-            let (from, socket) = link_source(part[a + 2..].trim(), names)?;
+            let source = part[a + 2..].trim();
+            let (from, socket) = match link_source(source, names) {
+                Err(_) if there => {
+                    ins.push(json!({ "key": key, "index": index, "find": source, "muted": muted }));
+                    continue;
+                }
+                found => found?,
+            };
             let (socket, si) = socket_key(socket)?;
             ins.push(json!({ "key": key, "index": index, "from": from, "socket": socket, "socket_index": si, "muted": muted }));
         } else if let Some(e) = find_top(part, "=") {
@@ -3007,6 +3973,12 @@ fn header<'a>(text: &'a str, word: &str) -> Option<Res<(String, &'a str)>> {
         match find_top(r, ":") {
             Some(i) => (&r[..i], &r[i + 1..]),
             None if word == "nodegroup" => (r, ""),
+            // `scene denoise` is a setting that there is not, and no name.
+            None if word == "scene"
+                && !r.trim().starts_with(|c: char| c == '"' || c.is_alphabetic() && !c.is_lowercase()) =>
+            {
+                ("", r)
+            }
             None => r.split_at(settings_start(r, word)),
         }
     } else {
@@ -3047,13 +4019,15 @@ fn settings(s: &str) -> Res<Vec<Value>> {
             }
             // These say enough without a number.
             let ready = is_ready(w[i]);
-            let alone = ready || ["metal", "metallic", "glass", "glow"].contains(&w[i]);
+            let pattern = is_pattern(w[i]);
+            let alone = ready || pattern || ["metal", "metallic", "glass", "glow", "worn"].contains(&w[i]);
             i += 1;
             let picture = ["image", "texture", "hdri"].contains(&w[from]);
             let mut name = match &vals[from] {
                 Val::Str(whole) => whole.clone(),
                 _ => {
-                    while !alone && !picture && is_word(i) {
+                    // `sky rot 90`: an ordinary one.
+                    while !alone && !picture && w[from] != "sky" && is_word(i) {
                         i += 1;
                     }
                     w[from..i].join(" ")
@@ -3061,17 +4035,27 @@ fn settings(s: &str) -> Res<Vec<Value>> {
             };
             let from = i;
             // `glass 1.33 #c73`: the color is that of the material, and only light has its own with it.
-            let plain =
-                ready || ["metal", "metallic", "glass", "rough", "roughness", "alpha", "coat"].contains(&name.as_str());
+            let plain = ready
+                || ["metal", "metallic", "glass", "rough", "roughness", "alpha", "coat", "bump", "worn"]
+                    .contains(&name.as_str());
             let glows = ["glow", "emission", "emissive"].contains(&name.as_str());
-            let own = |i: usize| !matches!(vals[i], Val::Color(_)) || glows || !plain && i == from;
+            let own = |i: usize| !matches!(vals[i], Val::Color(_)) || glows || pattern || !plain && i == from;
             while i < w.len() && (!is_name(i) && own(i) || picture && i == from) {
                 i += 1;
             }
-            let mut vals: Vec<Value> = vals[from..i].iter().map(Val::json).collect::<Res<_>>()?;
+            // `glow 2..12`: every copy has its own strength.
+            let each = |v: &Val| match v {
+                Val::Num(Num::Range(a, b), _) if glows => Ok(json!({ "range": [a, b] })),
+                v => v.json(),
+            };
+            let mut vals: Vec<Value> = vals[from..i].iter().map(each).collect::<Res<_>>()?;
             if ready {
                 vals.insert(0, json!(name));
                 out.push(json!(["ready", vals]));
+                continue;
+            }
+            if pattern {
+                out.push(json!(["pattern", [name, vals]]));
                 continue;
             }
             if name == "glass" {
@@ -3092,13 +4076,25 @@ fn settings(s: &str) -> Res<Vec<Value>> {
     Ok(out)
 }
 
+/// `props hp=100, tag="x"`
+fn named_values(word: &str, rest: &str) -> Res<Map<String, Value>> {
+    let mut m = Map::new();
+    for p in split_top(rest, ',') {
+        let (k, v) = p.split_once('=').ok_or_else(|| format!("'{word}' needs name=value, not '{p}'"))?;
+        m.insert(name_of(k)?, value(v)?.json()?);
+    }
+    Ok(m)
+}
+
 /// Where the settings begin in a header without a colon: `material Gold #fc5 metal`.
 fn settings_start(s: &str, word: &str) -> usize {
     let starts = |w: &str| match word {
-        "scene" => {
-            dims(w).is_some() || engine(w).is_some() || w.starts_with('@') || ["frames", "camera", "view"].contains(&w)
+        "scene" => dims(w).is_some() || engine(w).is_some() || w.starts_with('@') || SCENE_WORDS.contains(&w),
+        "world" if ["haze", "seen", "rot"].contains(&w) => true,
+        _ => {
+            w.starts_with('#')
+                || ["color", "strength", "image", "sky", "metal", "glass", "glow", "emission"].contains(&w)
         }
-        _ => w.starts_with('#') || ["color", "strength", "image", "metal", "glass", "glow", "emission"].contains(&w),
     };
     words(s).into_iter().find(|w| starts(w)).map_or(s.len(), |w| w.as_ptr() as usize - s.as_ptr() as usize)
 }
@@ -3220,6 +4216,24 @@ impl Parser {
     }
 
     /// Every name the text gives, so that lines without one don't take them.
+    /// `Juice: fill Glass .08` is `Juice: fill .08` indented under the glass.
+    fn fill_vessels(&mut self, tree: &mut Vec<Stmt>) {
+        let mut found = Vec::new();
+        take_fills(tree, &mut found);
+        for (vessel, mut s) in found {
+            if let Some(v) = named_stmt(tree, &vessel) {
+                v.children.push(s);
+            } else if self.old.as_ref().is_some_and(|e| e.objects.iter().any(|o| o.0 == vessel)) {
+                let i = find_top(&s.text, "|").unwrap_or(s.text.len());
+                s.text.insert_str(i, &format!(" | parent {} ", crate::fmt::q(&vessel)));
+                tree.push(s);
+            } else {
+                let hint = did_you_mean(&vessel, self.names.iter().map(String::as_str));
+                self.problem(s.line, format!("no '{vessel}' to fill{hint}"));
+            }
+        }
+    }
+
     fn read_names(&mut self, v: &[Stmt]) {
         for s in v {
             let name = find_top(&s.text, ":").and_then(|i| name_of(split_count(&s.text[..i]).0).ok());
@@ -3441,10 +4455,20 @@ impl Parser {
         if !name.is_empty() {
             m.insert("name".into(), json!(name));
         }
-        let mut c = Cursor::new(rest);
-        while let Some(w) = c.next() {
-            let r = scene_word(&mut m, w, &mut c);
-            self.keep(s.line, r);
+        for part in split_top(rest, '|') {
+            let part = part.trim();
+            if let Some(list) = part.strip_prefix("set ") {
+                let given = named_values("set", list);
+                if let Some(given) = self.keep(s.line, given) {
+                    m.insert("set".into(), json!(given));
+                }
+                continue;
+            }
+            let mut c = Cursor::new(part);
+            while let Some(w) = c.next() {
+                let r = scene_word(&mut m, w, &mut c);
+                self.keep(s.line, r);
+            }
         }
         self.scene = Some(json!(m));
         // The summary indents the collection tree under the scene.
@@ -3457,7 +4481,7 @@ impl Parser {
         }
         let name = if name.is_empty() { "World" } else { name };
         let Some(inputs) = self.keep(s.line, settings(rest)) else { return };
-        let nodes = self.nodes(&s.children);
+        let nodes = self.nodes(&s.children, self.old.is_some());
         self.world = Some(json!({ "line": s.line, "name": name, "inputs": inputs, "nodes": nodes }));
     }
 
@@ -3468,19 +4492,62 @@ impl Parser {
         if self.materials.iter().any(|m| m["name"] == json!(name)) {
             return self.problem(s.line, format!("material '{name}' is defined twice"));
         }
-        let Some(mut inputs) = self.keep(s.line, settings(rest)) else {
+        let Some(mut inputs) = self.keep(s.line, settings(&coded(rest))) else {
             self.broken.insert(name);
             return;
         };
-        let nodes = self.nodes(&s.children);
+        let there = self.old.as_ref().is_some_and(|e| e.materials.contains(&name));
         let Some((ready, plain)) = textured(s.line, &mut inputs, None) else {
+            if self.keep(s.line, has_texture(&inputs)).is_none() {
+                self.broken.insert(name);
+                return;
+            }
+            let nodes = self.nodes(&s.children, there);
             self.materials.push(json!({ "line": s.line, "name": name, "inputs": inputs, "nodes": nodes }));
             return;
         };
-        if let Some(c) = s.children.first() {
-            self.problem(c.line, "a ready-made material has its own nodes; write either its word or nodes");
-        }
+        let ready = self.refine(ready, &s.children);
         self.materials.push(json!({ "line": s.line, "name": name, "inputs": inputs, "nodes": ready, "plain": plain }));
+    }
+
+    /// Lines under a ready-made material change its nodes, `Grit: | Strength=.3`, or give it more.
+    fn refine(&mut self, ready: Value, lines: &[Stmt]) -> Value {
+        let mut made = ready.as_array().cloned().unwrap_or_default();
+        let name = |n: &Value| n["name"].as_str().unwrap_or("").to_string();
+        let mut names: Vec<String> = made.iter().map(name).collect();
+        names.extend(lines.iter().filter_map(|s| name_of(&s.text[..find_top(&s.text, ":")?]).ok()));
+        for s in lines {
+            if let Some(c) = s.children.first() {
+                self.problem(c.line, "nothing can be nested under a node");
+            }
+            let Some(n) = self.keep(s.line, node(s.line, &s.text, &names, true)) else { continue };
+            let inputs = n["inputs"].as_array().into_iter().flatten();
+            if let Some(e) = inputs.filter_map(|i| link_source(i["find"].as_str()?, &names).err()).next() {
+                self.problem(s.line, e);
+                continue;
+            }
+            match made.iter_mut().find(|m| m["name"] == n["name"]) {
+                Some(m) if n["type"] == "" => {
+                    for (key, same) in [("inputs", &["key", "index"][..]), ("settings", &["key"][..])] {
+                        let new = n[key].as_array().cloned().unwrap_or_default();
+                        let Some(old) = m[key].as_array_mut() else { continue };
+                        old.retain(|o| !new.iter().any(|n| same.iter().all(|k| o[k] == n[k]) && !o[same[0]].is_null()));
+                        old.extend(new);
+                    }
+                    if n["muted"] == true {
+                        m["muted"] = json!(true);
+                    }
+                }
+                Some(m) => *m = n,
+                None if n["type"] == "" => {
+                    let there: Vec<String> = made.iter().map(name).collect();
+                    let msg = format!("no node '{}' there; it has {}", name(&n), there.join(", "));
+                    self.problem(s.line, msg);
+                }
+                None => made.push(n),
+            }
+        }
+        json!(made)
     }
 
     fn node_group(&mut self, s: &Stmt, name: String, rest: &str) {
@@ -3490,10 +4557,8 @@ impl Parser {
         if self.node_groups.iter().any(|m| m["name"] == json!(name)) {
             return self.problem(s.line, format!("node group '{name}' is defined twice"));
         }
-        if s.text.contains("(compositor") {
-            return self.problem(s.line, "compositor node groups can't be built, only geometry and shader ones");
-        }
-        let kind = if s.text.contains("(shader") { "shader" } else { "geometry" };
+        let kind =
+            ["shader", "compositor"].into_iter().find(|k| s.text.contains(&format!("({k}"))).unwrap_or("geometry");
         let mut m = Map::new();
         let r = read_interface(rest, &mut m);
         self.keep(s.line, r);
@@ -3504,11 +4569,15 @@ impl Parser {
         m.insert("line".into(), json!(s.line));
         m.insert("name".into(), json!(name));
         m.insert("kind".into(), json!(kind));
-        m.insert("nodes".into(), self.nodes(&s.children));
+        // Without sockets it keeps those it has.
+        let keep = !m.contains_key("in") && !m.contains_key("out");
+        let there = keep && self.old.as_ref().is_some_and(|e| e.node_groups.iter().any(|g| m["name"] == json!(g)));
+        m.insert("nodes".into(), self.nodes(&s.children, there));
+        m.insert("keep".into(), json!(there));
         self.node_groups.push(json!(m));
     }
 
-    fn nodes(&mut self, v: &[Stmt]) -> Value {
+    fn nodes(&mut self, v: &[Stmt], there: bool) -> Value {
         let v: Vec<&Stmt> = v.iter().filter(|s| !s.text.starts_with("interface:")).collect();
         let mut names: Vec<String> =
             v.iter().filter_map(|s| find_top(&s.text, ":").and_then(|i| name_of(&s.text[..i]).ok())).collect();
@@ -3527,7 +4596,7 @@ impl Parser {
             if let Some(c) = s.children.first() {
                 self.problem(c.line, "nothing can be nested under a node");
             }
-            if let Some(n) = self.keep(s.line, node(s.line, &s.text, &names)) {
+            if let Some(n) = self.keep(s.line, node(s.line, &s.text, &names, there)) {
                 out.push(n);
             }
         }
@@ -3720,9 +4789,10 @@ impl Parser {
         let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
 
         // Words that name a material, or else a color.
+        let own: HashSet<&str> = self.materials.iter().filter_map(|m| m["name"].as_str()).collect();
         for o in self.objects.iter_mut().map(|o| &mut o.0).chain(self.changes.iter_mut().map(|c| &mut c.object)) {
             let mut wrong = Vec::new();
-            o.paint(&mats, &self.broken, &mut wrong);
+            o.paint(&mats, &own, &self.broken, &mut wrong);
             self.problems.extend(wrong.into_iter().map(|msg| Problem { line: o.line, msg }));
         }
 
@@ -3928,7 +4998,29 @@ fn engine(w: &str) -> Option<&'static str> {
         .find(|e| w == e.to_uppercase() || w == format!("{}_NEXT", e.to_uppercase()))
 }
 
+const SCENE_WORDS: [&str; 13] = [
+    "frames",
+    "EEVEE",
+    "Cycles",
+    "Workbench",
+    "camera",
+    "view",
+    "look",
+    "exposure",
+    "white",
+    "lens",
+    "caustics",
+    "transparent",
+    "units",
+];
+
 fn scene_word(m: &mut Map<String, Value>, w: &str, c: &mut Cursor<'_>) -> Res<()> {
+    // A number that may be left out, but not that of `64 samples`.
+    let maybe = |c: &mut Cursor<'_>| {
+        let n = c.words.get(c.i).and_then(|w| plain_number(w)).filter(|_| c.words.get(c.i + 1) != Some(&"samples"));
+        c.i += usize::from(n.is_some());
+        n
+    };
     let set = |m: &mut Map<String, Value>, k: &str, v: Value| {
         m.insert(k.into(), v);
     };
@@ -3950,12 +5042,46 @@ fn scene_word(m: &mut Map<String, Value>, w: &str, c: &mut Cursor<'_>) -> Res<()
         "world" => {
             c.next(); // the world block says the rest
         }
+        // What follows says it all, and every render is denoised.
+        "resolution" | "size" if c.words.get(c.i).is_some_and(|w| dims(w).is_some()) => {}
+        "engine" if c.words.get(c.i).is_some_and(|w| engine(w).is_some()) => {}
+        "denoise" | "denoised" | "denoising" => {}
+        "samples" | "fps" => {
+            let n = c.num(w)?;
+            set(m, w, json!(n));
+        }
         "view" | "look" => {
             let v = c.name(w)?;
             set(m, w, json!(v));
         }
+        "exposure" if c.words.get(c.i) == Some(&"auto") => {
+            c.next();
+            set(m, w, json!("auto"));
+            // `exposure auto -.7`: darker than what fits.
+            if let Some(n) = maybe(c) {
+                set(m, "exposure_by", json!(n));
+            }
+        }
+        "lens" => {
+            let much = maybe(c).unwrap_or(1.0);
+            set(m, w, json!(much));
+        }
+        "white" => {
+            if c.words.get(c.i) == Some(&"balance") {
+                c.next();
+            }
+            // As a camera finds it by itself.
+            if c.words.get(c.i) == Some(&"auto") {
+                c.next();
+                set(m, w, json!("auto"));
+                return Ok(());
+            }
+            let v = c.num("white").map_err(|e| e.replace("a number", "kelvin, like 5400, or auto"))?;
+            set(m, w, json!(v));
+        }
+        "caustics" => set(m, w, json!(true)),
         "exposure" => {
-            let v = c.num(w)?;
+            let v = c.num(w).map_err(|e| e.replace("a number", "a number or auto"))?;
             set(m, w, json!(v));
         }
         "transparent" => set(m, w, json!(true)),
@@ -3977,9 +5103,13 @@ fn scene_word(m: &mut Map<String, Value>, w: &str, c: &mut Cursor<'_>) -> Res<()
                 c.next();
                 set(m, "samples", json!(n));
             } else {
-                let known =
-                    ["frames", "EEVEE", "Cycles", "Workbench", "camera", "view", "look", "exposure", "transparent"];
-                return Err(format!("unknown scene setting '{w}'{}", did_you_mean(w, known)));
+                let like = did_you_mean(w, SCENE_WORDS);
+                let like = if like.is_empty() {
+                    "; any other goes after | set, as in Python: scene | set cycles.max_bounces=8".into()
+                } else {
+                    like
+                };
+                return Err(format!("unknown scene setting '{w}'{like}"));
             }
         }
     }
@@ -4022,6 +5152,7 @@ fn read(src: &str, old: Option<Existing>) -> Result<Value, Vec<Problem>> {
         tree.extend(nest(&lines, &mut i, indent, &mut p.problems));
     }
     p.read_names(&tree);
+    p.fill_vessels(&mut tree);
     p.written.clone_from(&p.names);
     p.names.extend(p.old.iter().flat_map(|e| &e.objects).map(|o| o.0.clone()));
     p.statements(&tree, None);
@@ -4119,6 +5250,20 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_turns_its_copies_after_their_own_turn() {
+        let rot = |text: &str, i: usize| {
+            let r = plan(text)["objects"][0]["copies"][i]["rot"].clone();
+            [0, 1, 2].map(|k| (r[k].as_f64().unwrap() * 1e3).round() / 1e3)
+        };
+        // Around Z that is another angle on top, around X and Y it isn't.
+        assert_eq!(rot("A x4: cube 1 rot 10 20 30 ring 3", 1), [10.0, 20.0, 120.0]);
+        assert_eq!(rot("A x4: cylinder x r.1 h1 ring 3", 1), [90.0, 0.0, 0.0]);
+        assert_eq!(rot("A x4: cylinder x r.1 h1 rot 0 0 -5 ring 3", 1), [90.0, 5.0, 0.0]);
+        assert_eq!(rot("A x4: cylinder x r.1 h1 rot 25 0 0 ring 3", 1), [115.0, 0.0, 0.0]);
+        assert_eq!(rot("A x4: cylinder y r.1 h1 rot 30 0 0 ring 3", 1), [30.0, -90.0, 0.0]);
+    }
+
+    #[test]
     fn rotations_and_centers() {
         let rot = |s: &str| plan(s)["objects"][0]["copies"][0]["rot"].clone();
         assert_eq!(rot("A: cube, rot z -30"), rot("A: cube, rot -30"));
@@ -4146,6 +5291,12 @@ mod tests {
         }
         for (s, want) in [("CYCLES", "Cycles"), ("eevee", "EEVEE"), ("BLENDER_EEVEE", "EEVEE")] {
             assert_eq!(plan(&format!("scene A: {s}\nB: cube"))["scene"]["engine"], want);
+        }
+        for (s, want) in
+            [("white auto", json!("auto")), ("white balance auto", json!("auto")), ("white 5400", json!(5400.0))]
+        {
+            let p = plan(&format!("scene cycles {s} lens .5\nB: cube"));
+            assert_eq!((&p["scene"]["white"], &p["scene"]["lens"]), (&want, &json!(0.5)), "{s}");
         }
     }
 
@@ -4202,10 +5353,90 @@ mod tests {
         for r in ready_made() {
             let (nodes, _) = textured(1, &mut vec![json!(["ready", [r.words[0]]])], None).unwrap();
             assert_eq!(nodes.as_array().unwrap().len(), r.nodes.len(), "{}: a line is no node", r.words[0]);
+            let names: std::collections::HashSet<_> =
+                nodes.as_array().unwrap().iter().map(|n| n["name"].as_str()).collect();
+            assert_eq!(names.len(), r.nodes.len(), "{}: two nodes with one name", r.words[0]);
             let text = nodes.to_string();
             assert!(
                 !text.contains("COLOR") && text.contains("\"name\":\"Skin\"") && text.contains("\"name\":\"Paint\"")
             );
+        }
+        // Every material can be worn: what was its roughness is scaled, in one place more than in the other.
+        for r in ready_made() {
+            let mut looks = vec![json!(["ready", [r.words[0]]]), json!(["worn", [2.0]]), json!(["roughness", [0.3]])];
+            let (nodes, _) = textured(1, &mut looks, None).unwrap();
+            let nodes = nodes.as_array().unwrap();
+            let names: std::collections::HashSet<_> = nodes.iter().map(|n| n["name"].as_str()).collect();
+            assert_eq!((names.len(), looks.len()), (nodes.len(), 0), "{}", r.words[0]);
+            let find = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap().to_string();
+            assert!(find("Skin").contains("\"from\":\"Sheen\""), "{}", find("Skin"));
+            let before =
+                if ["wood", "leather", "brushed", "tiles", "rust"].contains(&r.words[0]) { "Shine" } else { "0.3" };
+            assert!(find("Sheen").contains(before) && find("Sheen").contains("Rubbed"), "{}", find("Sheen"));
+        }
+        // `bump` of a list is for those that have a texture.
+        let m = &plan("A x3: cube 1 step 2 terracotta/#7ee/oak bump 2")["objects"][0]["turns"][1][0];
+        assert_eq!((m["name"].as_str(), m["nodes"].is_null()), (Some("7ee"), true), "{m}");
+        assert!(errors("A x2: cube 1 step 2 #333/#7ee bump 2")[0].contains("goes with the word for a texture"));
+        // Other words for it, and for glass.
+        let look = |text: &str| plan(&format!("A: cube 1 {text}"))["objects"][0]["mats"][0].clone();
+        for (text, same) in [
+            ("old oak", "worn oak"),
+            ("scratched brass rough .3", "worn brass rough .3"),
+            ("Weathered Oak", "worn oak"),
+            ("aged #c22", "worn #c22"),
+            ("frosted glass", "glass rough .35"),
+            ("glass frosted rough .2", "glass rough .2"),
+            ("clear glass", "glass"),
+        ] {
+            let sorted = |m: &Value| {
+                let mut l: Vec<_> = m["looks"].as_array().unwrap().iter().map(Value::to_string).collect();
+                l.sort();
+                (m["nodes"].clone(), l, m["color"].clone())
+            };
+            assert_eq!(sorted(&look(text)), sorted(&look(same)), "{text}");
+        }
+        let p = plan("material old oak: #c22\nA: cube 1 old oak");
+        assert_eq!(p["objects"][0]["mats"][0], json!({ "name": "old oak" }));
+        // Varnish mirrors more than bare wood.
+        for (text, want) in [("oak", 0.25), ("oak rough .35", 0.375), ("oak rough .1", 0.5)] {
+            let m = &plan(&format!("A: cube 1 {text}"))["objects"][0]["mats"][0]["nodes"];
+            let skin = m.as_array().unwrap().iter().find(|n| n["name"] == "Skin").unwrap();
+            let i = skin["inputs"].as_array().unwrap().iter().find(|i| i["key"] == "Specular IOR Level").unwrap();
+            assert_eq!(i["value"], want, "{text}");
+        }
+        // Every material can have every pattern: no two nodes with one name, and its color comes from there.
+        for r in ready_made() {
+            for (words, _, _) in patterns() {
+                let mut looks = settings(&format!("{} {} #c33 .2", r.words[0], words[0])).unwrap_or_default();
+                if r.words[0] == "(any)" {
+                    looks = settings(&format!("{} .2 #c33", words[0])).unwrap();
+                }
+                let (nodes, _) = textured(1, &mut looks, None).unwrap();
+                let nodes = nodes.as_array().unwrap();
+                let names: std::collections::HashSet<_> = nodes.iter().map(|n| n["name"].as_str()).collect();
+                assert_eq!(names.len(), nodes.len(), "{} {}: two nodes with one name", r.words[0], words[0]);
+                let text = json!(nodes).to_string();
+                assert!(
+                    !text.contains("COLOR") && !text.contains("OTHER") && text.contains("\"from\":\"Pattern\""),
+                    "{text}"
+                );
+                assert!(text.contains("0.60383"), "the second color, {text}");
+            }
+        }
+        // Color and size in any order, beside the color of the material; `glow` keeps its own.
+        for text in ["wool #eee diamonds #222 .3 rough .7", "#eee wool rough .7 diamonds .3 #222"] {
+            let m = &plan(&format!("A: plane 1 {text}"))["objects"][0]["mats"];
+            let m = m.as_array().unwrap();
+            let find =
+                |name: &str| m[0]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == name).unwrap().to_string();
+            assert_eq!(m.len(), 1, "{text}: {m:?}");
+            assert!(
+                find("Pattern").contains("0.85499") && find("Pattern").contains("0.016"),
+                "{text}: {}",
+                find("Pattern")
+            );
+            assert!(find("Bands").contains("0.15"), "{text}: {}", find("Bands"));
         }
         // The size, the color and the roughness in any order; other settings are left for the material.
         for text in
@@ -4217,6 +5448,15 @@ mod tests {
             let size = m["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "Size").unwrap();
             assert_eq!(size["inputs"][1]["value"], 0.5, "{text}");
         }
+        // The pattern of some kinds is calmer than that of others.
+        let force = |kind: &str| {
+            let (nodes, _) = textured(1, &mut vec![json!(["ready", [kind]])], None).unwrap();
+            let n = nodes.as_array().unwrap().iter().find(|n| n["name"] == "Force").unwrap().clone();
+            let to = n["inputs"].as_array().unwrap().iter().find(|i| i["key"] == "To Max").unwrap();
+            to["value"].as_f64().unwrap()
+        };
+        assert_eq!(force("wood"), force("oak"));
+        assert!(force("boxwood") < force("maple") && force("maple") < force("oak") && force("oak") < force("rosewood"));
         // On a part: alone, with a color before or after it, or as the name of a material.
         let mats = |text: &str| plan(text)["objects"][0]["mats"].clone();
         assert_eq!(mats("A: cube 1 wood")[0]["name"], "wood");
@@ -4224,7 +5464,176 @@ mod tests {
         assert_eq!(mats("A: cube 1 wood #b98a56 rough .3")[0]["name"], "wood #b98a56 rough .3");
         assert_eq!(mats("A: cube 1 #b98a56 leather").as_array().unwrap().len(), 1);
         assert_eq!(mats("A: cube 1 wood\nmaterial wood: #c22")[0], json!({ "name": "wood" }));
-        assert!(parse("material A: wood\n  N: TexNoise").is_err());
+    }
+
+    #[test]
+    fn a_torus_has_its_radii_with_or_without_r() {
+        for text in ["A: torus .0368 .0026 at 1 0 0", "A: torus at 1 0 0 .0368 .0026"] {
+            assert_eq!(plan(text), plan("A: torus r.0368 .0026 at 1 0 0"), "{text}");
+        }
+    }
+
+    #[test]
+    fn drinks_have_their_own_color() {
+        for (text, want) in [
+            ("whisky", "glass 1.36 rough 0 #e19020 depth 0.05"),
+            ("black coffee", "glass 1.34 rough 0 #b76927 depth 0.003"),
+            ("olive oil", "glass 1.47 rough 0 #ecd04a depth 0.05"),
+            ("ice", "glass 1.31 rough 0 #ffffff"),
+            // Another color is that of all of it.
+            ("whisky #a05010 rough .1", "glass 1.36 #a05010 rough .1"),
+            ("oak", "oak"),
+        ] {
+            assert_eq!(poured(text), want, "{text}");
+        }
+        let mats = |text: &str| plan(text)["objects"][1]["mats"].clone();
+        let glass = "G: cylinder r.4 h1 | shell .02 open top";
+        // The water of a pond is dark, that in a glass is clear.
+        for water in ["", " water"] {
+            assert_eq!(mats(&format!("{glass}\n  W: fill .5{water}"))[0]["name"], "clear water");
+        }
+        assert_eq!(mats(&format!("{glass}\n  W: fill .5 red wine"))[0]["name"], "red wine");
+        assert_eq!(mats(&format!("{glass}\n  I: ice .1"))[0]["name"], "ice");
+        assert_eq!(mats(&format!("{glass}\n  I: ice .1 #8cf"))[0]["name"], "8cf");
+    }
+
+    #[test]
+    fn copies_can_be_said_first() {
+        assert_eq!(plan("A: cube 1 | cut x3 cube .1 step .3"), plan("A: cube 1 | cut cube x3 .1 step .3"));
+        assert_eq!(plan("A: x3x2 cube .1 step 1 1")["objects"].as_array().unwrap().len(), 1);
+        for points in ["0,±.3,-.6 0,±.3,.6", "0,0,0 0,±.3,.6"] {
+            let e = errors(&format!("A: cube 1 | cut tube {points} r.1"));
+            assert!(e[0].contains("± works in at, not in the points of a tube"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn colors_have_names() {
+        let mats = |text: &str| -> Vec<Value> {
+            plan(&format!("A: cube 1 {text}"))["objects"][0]["mats"].as_array().unwrap().clone()
+        };
+        let names = |text: &str| -> Vec<String> {
+            mats(text).iter().map(|m| m["name"].as_str().unwrap().to_string()).collect()
+        };
+        // The color of one word and the surface of the other, in any order.
+        for (text, color, surface) in [
+            ("black leather", "#101010", "leather"),
+            ("leather black", "#101010", "leather"),
+            ("red velvet rough .8", "#d01c1c", "velvet"),
+            ("white marble 2 rough .1", "#f0f0f0", "marble"),
+            ("brass brushed rough .25", "#d3ae70", "brushed"),
+            ("brushed brass rough .25", "#d3ae70", "brushed"),
+            ("oak white", "#f0f0f0", "oak"),
+            ("at 0 0 1 oak rough .3", "#b08a5a", "oak"),
+            ("Black Leather", "#101010", "leather"),
+        ] {
+            let m = mats(text);
+            assert_eq!(m.len(), 1, "{text}: {m:?}");
+            assert_eq!(m[0]["color"], json!(hex(color)), "{text}");
+            let made = ready_made().iter().find(|r| r.is(surface)).unwrap();
+            let paint = m[0]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "Paint").unwrap();
+            assert_eq!(paint["label"], made.words[0], "{text}");
+        }
+        for (text, color, looks) in [
+            ("gold rough .1", "#ffc356", json!([["metallic", [1.0]], ["rough", [0.25]], ["rough", [0.1]]])),
+            ("black rubber", "#101010", json!([["metallic", [0]], ["rough", [0.9]]])),
+            ("yellow rough .2", "#f2c21a", json!([["rough", [0.2]]])),
+            ("blue metal rough .2", "#1f5fd0", json!([["metal", [1]], ["rough", [0.2]]])),
+            ("metal rough .3", "#a8abb0", json!([["metal", [1]], ["rough", [0.3]]])),
+            ("green glass", "#2e9e3a", json!([["roughness", [0]], ["transmission", [1]]])),
+            ("glass green", "#2e9e3a", json!([["roughness", [0]], ["transmission", [1]]])),
+        ] {
+            let m = mats(text);
+            assert_eq!((m.len(), &m[0]["color"]), (1, &json!(hex(color))), "{text}: {m:?}");
+            let flat = |v: &Value| v.to_string().replace(".0]", "]");
+            assert_eq!(flat(&m[0]["looks"]), flat(&looks), "{text}");
+        }
+        // Several materials are several, in the order in which they are written.
+        assert_eq!(names("green leather paper"), ["green leather", "paper"]);
+        assert_eq!(names("leather black paper"), ["leather", "black paper"]);
+        assert_eq!(names("leather paper"), ["leather", "paper"]);
+        assert_eq!(names("oak brass"), ["oak", "brass"]);
+        assert_eq!(names("gold velvet"), ["gold velvet"]);
+        assert_eq!(names("#333 leather #eee paper"), ["333 leather", "eee paper"]);
+        assert_eq!(names("red blue"), ["red", "blue"]);
+        // Copies take them in turn, with the same surface.
+        let p = plan("A x2: cube 1 step 2 0 0 oak/walnut rough .3\nB x2: cube 1 step 2 0 0 at 0 3 0 red/#3a6 velvet");
+        assert_eq!(p["objects"][0]["turns"][1][0]["name"], "walnut rough .3");
+        assert_eq!(p["objects"][1]["turns"][1][0]["name"], "#3a6 velvet".trim_start_matches('#'));
+        // Or each has its own.
+        let p = plan("A x4: cube 1 step 2 0 0 oak rough .3/black leather/#333 metal rough .1 | bevel .1");
+        let names: Vec<_> = p["objects"][0]["turns"].as_array().unwrap().iter().map(|t| t[0]["name"].clone()).collect();
+        assert_eq!(names, ["oak rough .3", "black leather", "333 metal rough .1"]);
+        // A color belongs to the word beside it, and everything else to all of them.
+        let turns = |text: &str| -> Vec<String> {
+            let p = plan(&format!("A x3: cube 1 step 2 0 0 {text}"));
+            let all = p["objects"][0]["turns"].as_array().unwrap_or_else(|| panic!("{text}: {p}")).clone();
+            all.iter()
+                .map(|t| {
+                    if t.as_array().unwrap().len() == 1 {
+                        t[0]["name"].as_str().unwrap().into()
+                    } else {
+                        t.to_string()
+                    }
+                })
+                .collect()
+        };
+        for (text, want) in [
+            ("oak/walnut #6b4a30/pine", ["oak", "walnut #6b4a30", "pine"].as_slice()),
+            ("walnut #6b4a30/oak", &["walnut #6b4a30", "oak"]),
+            ("#6b4a30 walnut/oak", &["6b4a30 walnut", "oak"]),
+            ("oak #aa8844/walnut #6b4a30", &["oak #aa8844", "walnut #6b4a30"]),
+            ("oak/black leather", &["oak", "black leather"]),
+            ("black/white leather rough .4", &["black leather rough .4", "white leather rough .4"]),
+            ("rough .3 oak/walnut", &["rough .3 oak", "rough .3 walnut"]),
+            ("linen stripes #c33 .05/oak", &["linen stripes #c33 .05", "oak"]),
+            ("#eee/rough .2 #c33/navy linen", &["eee", "rough .2 #c33", "navy linen"]),
+            ("wool dots #111 .1/#222/#333 checks .2", &["wool dots #111 .1", "222", "333 checks .2"]),
+            ("rough .2 gold/#333 rough .4 oak", &["rough .2 gold", "333 rough .4 oak"]),
+        ] {
+            assert_eq!(turns(text), want, "{text}");
+        }
+        // A material of the text has the name first.
+        let p = plan("material black leather: #111\nmaterial Dark red leather: #511\nA: cube 1 black leather\nB: cube 1 at 2 0 0 Dark red leather");
+        assert_eq!(p["objects"][0]["mats"], json!([{ "name": "black leather" }]));
+        assert_eq!(p["objects"][1]["mats"], json!([{ "name": "Dark red leather" }]));
+        let said = |s: &str| parse(s).unwrap_err().iter().map(|p| p.msg.clone()).collect::<Vec<_>>().join("; ");
+        assert_eq!(
+            said("material Wall: plaster\nA: cube 1 Wall rough .3"),
+            "'Wall' is a material with its own line; write 'rough .3' there"
+        );
+        assert!(said("material oak: #a86\nA: cube 1 oak rough .3").starts_with("'oak' is a material with its own line"));
+        assert!(
+            said("material Oak: oak\nA x2: cube 1 step 2 0 0 Oak/walnut rough .3").contains("write 'rough .3' there")
+        );
+        assert_eq!(
+            plan("material M: brushed brass rough .2")["materials"][0]["plain"]["color"],
+            json!({ "color": hex("#d3ae70") })
+        );
+    }
+
+    #[test]
+    fn nodes_of_a_ready_made_material_can_be_changed() {
+        let node = |text: &str, name: &str| {
+            let p = plan(text);
+            p["materials"][0]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == name).unwrap().clone()
+        };
+        let input =
+            |n: &Value, key: &str| n["inputs"].as_array().unwrap().iter().find(|i| i["key"] == key).unwrap().clone();
+        let plain = node("material W: plaster 3", "Grit");
+        let flat = node("material W: plaster 3\n  Grit: | Strength=.5", "Grit");
+        assert_eq!((&flat["type"], &input(&flat, "Strength")["value"]), (&json!("Bump"), &json!(0.5)));
+        assert_eq!(input(&flat, "Distance"), input(&plain, "Distance"));
+        assert_eq!(flat["inputs"].as_array().unwrap().len(), plain["inputs"].as_array().unwrap().len());
+        let deep = node("material W: plaster 3 bump 2", "Grit");
+        let far = |n: &Value| input(n, "Distance")["value"].as_f64().unwrap();
+        assert!((far(&deep) - 2.0 * far(&plain)).abs() < 1e-9);
+        // A new node, and a link to one that is there.
+        let more = node("material W: plaster\n  Spots: TexNoise | Scale=3\n  Grit: | Height<-Spots.Factor", "Grit");
+        assert_eq!(input(&more, "Height")["from"], "Spots");
+        let said = |s: &str| parse(s).unwrap_err()[0].msg.clone();
+        assert!(said("material W: plaster\n  Grid: | Strength=.5").starts_with("no node 'Grid' there; it has "));
+        assert!(parse("material W: plaster\n  Grit: | Height<-Nothing.Factor").is_err());
     }
 
     #[test]
@@ -4272,6 +5681,10 @@ mod tests {
             ("A x3: cube", "copies need 'step'"),
             ("A: cube, step (1, 0, 0)", "need a number of copies"),
             ("A: cube (1, 2, 3)", "has no word before it"),
+            ("A: cylinder .1 .3", "is .1 the radius or the width? Write r.1 or d.1, and h.5 for the height"),
+            ("A: torus .1", "a torus needs two radii"),
+            ("scene white warm\nA: cube", "'white' needs kelvin, like 5400, or auto, not warm"),
+            ("scene exposure more\nA: cube", "'exposure' needs a number or auto, not more"),
             ("A: cube, at (1, 2", "a bracket is not closed"),
             ("A: cube, ortho 3", "doesn't apply to a cube"),
             ("A: cube | parent B\nB: cube | parent A", "its own ancestor"),

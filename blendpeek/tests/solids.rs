@@ -26,6 +26,96 @@ fn built(test: &str, lines: &[(&str, &str)]) -> Option<String> {
     Some(said)
 }
 
+#[test]
+fn ready_made_shapes_keep_the_size_they_are_given() {
+    check(
+        "ready",
+        &[
+            // The tops of the boards are at height 0, so that things stand on them.
+            ("A: planks 2x1x.04 wide .2 gap .004", "x -1..1, y -0.5..0.5, z -0.04..0"),
+            ("B: planks y 1x2 at 3 0 0 wide .25 long 2", "x 2.5..3.5, y -1..1, z -0.02..0"),
+            (
+                "C: planks 1x1x.05 at 5 0 0 wide .5 long 5 | cut cylinder r.2 h1 at 5 .25 0",
+                "x 4.5..5.5, y -0.5..0.5, z -0.05..0; closed, 3 pieces, 1 hole through",
+            ),
+            ("D: book .16x.23x.03 at 7 0 .015", "x 6.92..7.08, y -0.115..0.115, z 0..0.03"),
+            // The size of a room is the space in it; its walls go a bit below the floor.
+            (
+                "E: room 4x3x2.5 at 11 0 0 | cut cube .6x1x1 at 9 0 1.2",
+                "x 8.85..13.15, y -1.65..1.65, z -0.1..2.65; closed, 1 piece, 1 hole through",
+            ),
+            ("F: room 4x3x2.5 at 17 0 0 wall .1 skirt 0", "x 14.9..19.1, y -1.6..1.6, z -0.1..2.6"),
+            ("G: towel .26x.36x.05 at 20 0 0", "x 19.87..20.13, y -0.18..0.18, z 0..0.05"),
+            ("H: napkin .2x.3 at 21 0 0", "x 20.9..21.1, y -0.15..0.15, z 0..0.01"),
+        ],
+    );
+}
+
+#[test]
+fn pipes_get_thicker_and_thinner() {
+    check(
+        "taper",
+        &[
+            ("A: tube 0,0,0 2,0,0 r.1,.3,.05", "x 0..2, y -0.3..0.3, z -0.3..0.3"),
+            // A corner is as thick as the pipe beside it.
+            ("B: tube 0,0,0 1,0,0 1,1,0 r.1,.1 at 4 0 0", "x 4..5.1, y -0.1..1, z -0.1..0.1"),
+            (
+                "C: tube 0,0,0 1,0,0 r.05 .2 .05 at 8 0 0 | cut cube 1 at 8.5 0 .5",
+                "x 8..9, y -0.2..0.2, z -0.2..0; closed, 1 piece",
+            ),
+            (
+                "D: cube 1 at 0 5 0 | cut tube 0,0,-1 0,0,1 r.1,.3 at 0 5 0",
+                "x -0.5..0.5, y 4.5..5.5, z -0.5..0.5; closed, 1 piece, 1 hole through",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn flat_and_bent_things_keep_their_size() {
+    check(
+        "flat",
+        &[
+            ("A: tube 0,0,0 1,0,0 r.1x.02", "x 0..1, y -0.1..0.1, z -0.02..0.02"),
+            ("B: tube 0,0,0 .5,0,0 1,0,0 r.02x.01,.1x.02,.02x.01 at 2 0 0", "x 2..3, y -0.1..0.1, z -0.02..0.02"),
+            // Around an upright axis .4 behind it: its middle stays and its ends go back.
+            (
+                "C: cube .6x.01x.3 at 4 -.4 0 | wrap .4",
+                "x 3.724..4.276, y -0.405..-0.289, z -0.15..0.15; closed, 1 piece",
+            ),
+            (
+                "D: cube .6x.01x.3 at 6 .4 0 | wrap -.4",
+                "x 5.724..6.276, y 0.289..0.405, z -0.15..0.15; closed, 1 piece",
+            ),
+            // It lies on the table, its handle to the left.
+            ("E: spoon .14 at 8 0 0", "x 7.93..8.07, y -0.015..0.015, z 0..0.011"),
+            ("F: fork .19 at 9 0 0", "x 8.905..9.095, y -0.012..0.012, z 0..0.014"),
+            ("G: knife .22 at 10 0 0", "x 9.89..10.11, y -0.009..0.011, z 0..0.006"),
+        ],
+    );
+}
+
+#[test]
+fn grooves_go_around_round_shapes() {
+    check(
+        "flute",
+        &[
+            ("A: cylinder r.2 h1 | flute 12 .02", "x -0.2..0.2, y -0.2..0.2, z -0.5..0.5; closed, 1 piece"),
+            (
+                "B: lathe 0,0 .1,0 .1,.3 .09,.3 .09,.01 0,.01 at 1 0 0 | flute 24 .003 from .05 to .2",
+                "x 0.9..1.1, y -0.1..0.1, z 0..0.3; closed, 1 piece",
+            ),
+            // Many sides, and still no seam.
+            ("D: sphere r.7 at 6 0 0 | flute 48 .05", "x 5.3..6.7, y -0.7..0.7, z -0.7..0.7; closed, 1 piece"),
+            // Less than nothing: ribs.
+            (
+                "C: cylinder x r.2 h1 at 3 0 0 | flute 12 -.02",
+                "x 2.5..3.5, y -0.214..0.214, z -0.214..0.214; closed, 1 piece",
+            ),
+        ],
+    );
+}
+
 /// Every line of `lines` is a part and what the report has to say about it.
 fn check(test: &str, lines: &[(&str, &str)]) {
     // The report has a line for each part only if there are few.
@@ -36,6 +126,38 @@ fn check(test: &str, lines: &[(&str, &str)]) {
             let line = said.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no {name} in\n{said}"));
             assert_eq!(line.split_once(": ").unwrap().1, *want, "{text}\n{said}");
         }
+    }
+}
+
+/// A size, closed and one piece, says little about walls: here the volume does.
+#[test]
+fn walls_and_drinks_have_the_right_volume() {
+    if build::find_blender(None).is_err() {
+        eprintln!("skipped: Blender is not installed here");
+        return;
+    }
+    let dir: PathBuf = std::env::temp_dir().join(format!("blendpeek-volumes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blendpeek = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_blendpeek")).args(args).current_dir(&dir).output().unwrap();
+        let said = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b).replace("\r\n", "\n")).concat();
+        assert!(out.status.success(), "{said}");
+        said
+    };
+    // A wall as thick as the rounding: many planes meet in one corner of the space inside.
+    let text = "Box: prism -1.5,-1 1.5,-1 1,1 -1,1 h1.4 | bevel .1 seg 5 | shell .1 open top\n\
+                Pot: lathe 0,0 .16,0 .2348,.1249 .146,.2498 at 72 .0815 .1543 scale .97 | bevel .0017 seg 3 bottom | shell .0055 open top\n\
+                \x20 Drink: fill .2322\n\
+                Bowl: lathe 0,0 1.2,0 (1.4571,.6702) 1.1545,1.3403 1.3253,2.0105 .8397,2.6807 at 8 0 0 | shell .1482 open top | noise .0222 size 1.5";
+    blendpeek(&["build", text, "-o", "s.blend"]);
+    let code = "for o in D.objects:\n    b = bmesh.new()\n    b.from_mesh(o.data)\n    \
+                print(o.name, round(b.calc_volume(signed=True), 4), sum(len(e.link_faces) != 2 for e in b.edges))";
+    let said = blendpeek(&["run", "s.blend", code]);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, want) in [("Box", 1.58), ("Pot", 0.0024), ("Drink", 0.0268), ("Bowl", 4.35)] {
+        let line = said.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no {name} in\n{said}"));
+        let numbers: Vec<f64> = line.split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+        assert!((numbers[0] / want - 1.0).abs() < 0.03 && numbers[1] == 0.0, "{name} should have {want}:\n{said}");
     }
 }
 
@@ -99,6 +221,89 @@ fn outlines_stand_up() {
             ),
         ],
     );
+}
+
+#[test]
+fn melted_parts_flow_into_each_other() {
+    let lines = [
+        // It stays as large as it was.
+        ("A: cube .1 | add cube .04x.04x.1 at 0 0 .1 | melt .01", "x -0.05..0.05, y -0.05..0.05, z -0.05..0.15; closed, 1 piece"),
+        // What is near each other grows together.
+        ("B: sphere r.05 at 1 0 0 | add sphere r.05 at 1.105 0 0 | melt .02", "x 0.95..1.155, y -0.05..0.05, z -0.05..0.05; closed, 1 piece"),
+        ("C: sphere r.05 at 2 0 0 | add sphere r.05 at 2.2 0 0 | melt .02", "x 1.95..2.25, y -0.05..0.05, z -0.05..0.05; closed, 2 pieces"),
+        (
+            "D: cylinder r.04 h.095 at 3 0 0 | shell .004 open top | add tube 3.038,0,.025 (3.078,0,0) 3.038,0,-.025 r.006 | melt .004",
+            "x 2.96..3.084, y -0.04..0.04, z -0.047..0.047; closed, 1 piece, 1 hole through",
+        ),
+        ("E: cube .1 at 4 0 0 #a33 | add cube .1 at 4 0 .1 oak | melt .01 | cut sphere r.02 at 4 -.05 0", "x 3.95..4.05, y -0.05..0.05, z -0.05..0.15; closed, 1 piece"),
+    ];
+    check("melt", &lines);
+    for (line, why) in [
+        ("A: cube 1 | melt", "melt"),
+        ("A: cube 1 | melt 0", "melt can't use '0'; write how round"),
+        ("A: cube 1 | melt .1 soft", "melt can't use 'soft'"),
+        ("A: plane 1 | melt .1", "melt needs a closed shape"),
+        ("A: cube 4 | melt .001", "is too fine for a shape of this size; from 0.0"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_blendpeek"))
+            .args(["build", line, "-o", "never.blend"])
+            .current_dir(std::env::temp_dir())
+            .output()
+            .expect("run blendpeek");
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success() && said.contains(why), "{line}: {said}");
+    }
+}
+
+#[test]
+fn what_is_on_a_turned_part_turns_with_it() {
+    check(
+        "turned-parent",
+        &[
+            (
+                "Board: cube 2x1x.1 at 0 0 0 rot 0 0 90 | bevel .01",
+                "x -0.5..0.5, y -1..1, z -0.05..0.05; closed, 1 piece",
+            ),
+            ("Peg: cube .1x.1x.2 at .9 .4 .15 | parent Board", "x -0.45..-0.35, y 0.85..0.95, z 0.05..0.25"),
+            (
+                "Lean: cube 1x1x.1 at 5 0 0 rot 0 90 0 | hole r.1",
+                "x 4.95..5.05, y -0.5..0.5, z -0.5..0.5; closed, 1 piece, 1 hole through",
+            ),
+            ("Top: cube .1 at 0 0 .1 | parent Lean", "x 5.05..5.15, y -0.05..0.05, z -0.05..0.05"),
+            // Across the gap between two boards, not in it.
+            ("Deck: planks x 2x1x.04 at 10 0 1 wide .5 gap .02", "x 9..11, y -0.5..0.5, z 0.96..1"),
+            ("Box: cube .2 at 10 0 on Deck", "x 9.9..10.1, y -0.1..0.1, z 1..1.2"),
+        ],
+    );
+    check(
+        "scaled-parent",
+        &[
+            (
+                "Half: cube 2x1x1 at 0 5 0 scale .5 | bevel .01",
+                "x -0.5..0.5, y 4.75..5.25, z -0.25..0.25; closed, 1 piece",
+            ),
+            ("On: cube .2 at .8 0 .6 | parent Half", "x 0.35..0.45, y 4.95..5.05, z 0.25..0.35"),
+            ("Twice: copy Half at 4 5 0 scale 2", "x 3..5, y 4.5..5.5, z -0.5..0.5"),
+        ],
+    );
+}
+
+#[test]
+fn every_copy_of_a_parent_has_its_children() {
+    let lines = [
+        ("Car x3: cube 1x.5x.3 step 2 0 0", ""),
+        ("Cabin: cube .4x.4x.3 at 0 0 .3 | cut cube .1x1x.1 at 0 0 .3 | parent Car", ""),
+        ("Light: sphere r.02 at 0 0 .16 | parent Cabin", ""),
+        ("Wheel x2: cylinder y r.1 h.05 at -.3 0 -.2 step .6 0 0 | add cube .6x.02x.02 at 0 0 -.2 | parent Car", ""),
+    ];
+    let Some(said) = built("children", &lines) else { return };
+    for want in [
+        "Cabin, Cabin.001, Cabin.002: 3 of 0.4x0.4x0.3 within x -0.2..4.2, y -0.2..0.2, z 0.15..0.45; closed, 1 piece, 1 hole through",
+        "Light, Light.001, Light.002: 3 of 0.04x0.04x0.04 within x -0.02..4.02, y -0.02..0.02, z 0.44..0.48",
+        "Wheel, Wheel.002, Wheel.004: 3 of 0.8x0.05x0.2 within x -0.4..4.4, y -0.025..0.025, z -0.3..-0.1; closed, 1 piece",
+    ] {
+        assert!(said.contains(want), "{want}\nnot in\n{said}");
+    }
 }
 
 #[test]
@@ -202,9 +407,28 @@ fn round_ends_leave_the_opening_free() {
             ("Slot: prism 0,0 2,0 (2.5,.5) 2,1 0,1 (-.5,.5) h1 | shell .1 open front", pill),
             ("Back: prism 0,0 2,0 (2.5,.5) 2,1 0,1 (-.5,.5) 0,0 h1 | shell .1 open front | cut cube 1.7x.2x.7 at 1 0 0", pill),
             ("Pot: lathe 0,0 .5,0 (.7,.2) .5,.4 0,.4 | shell .03 open top", "x -0.7..0.7, y -0.7..0.7, z 0..0.4; closed, 1 piece"),
+            // A round rim that is a little higher than the flat top inside it
+            (
+                "Rim: lathe 0,0 .12,0 (.128,.002) .132,.012 .178,.29 .192,.29 (.199,.293) .2,.3 .205,.35 (.204,.357) .197,.358 \
+                 at 3 0 0 | shell .014 open top | bevel .003 seg 3 top",
+                "x 2.794..3.206, y -0.206..0.206, z 0..0.359; closed, 1 piece",
+            ),
             ("Loop: tube 0,0,0 1,0,0 1,1,0 0,1,0 0,0,0 r.05 | cut cube .5 at .5 .5 9", "x -0.035..1.035, y -0.035..1.035, z -0.05..0.05; closed, 1 piece, 1 hole through"),
         ],
     );
+}
+
+#[test]
+fn thin_walls_follow_an_outline_of_any_scale() {
+    let cup = "lathe 0,0 .032,0 (.0268,.0109) .0418,.0219 .0404,.0328 .0475,.0437";
+    let lines = [
+        (format!("A: {cup} | shell .0022 open top"), "x -0.047..0.047, y -0.047..0.047, z 0..0.044; closed, 1 piece"),
+        (
+            format!("B: {cup} at 1 0 0 scale 2 | shell .0022 open top floor .01"),
+            "x 0.905..1.095, y -0.095..0.095, z 0..0.087; closed, 1 piece",
+        ),
+    ];
+    check("walls", &lines.iter().map(|l| (l.0.as_str(), l.1)).collect::<Vec<_>>());
 }
 
 #[test]

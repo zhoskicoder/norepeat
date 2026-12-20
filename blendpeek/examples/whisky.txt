@@ -1,50 +1,25 @@
-scene 960x540 cycles 128 samples
-world image interior .04
-material Walnut: wood #2a160b rough .32 coat .3 "Coat Roughness" .25
-material Glass: #ffffff glass 1.5 rough 0
-material Whisky: #d8741a glass 1.36 rough 0
-material Ice: #f2f7ff glass 1.31 rough .04
-material Brass: brushed #c9a052 metal rough .28
-material BottleGlass: #f4f0e6 glass 1.5 rough 0
-material Paper: fabric #e6d6b4 rough .85
-material Cork: #a07a4e rough .9
-material Bulb: glow #ffa04a 14
-
-Board_{1}: cube 3x.14x.035 at 0 -.65 -.0175 x11 step 0 .1432 0 Walnut | bevel .0015 seg 2
-
-Glass: lathe 0,0 .040,0 (.0418,.0006) .0425,.003 .0425,.0935 (.041,.0952) .0395,.0935 .0395,.017 (.037,.015) .034,.015 0,.015 Glass | cut cube .0045x.008x.04 at 0 0 .028 x20 ring .0437 | bevel .0008 seg 2
-Whisky: lathe 0,.0151 .0342,.0151 (.0372,.0153) .0397,.017 .0397,.05 0,.05 Whisky
-Ice: cube .045 at .002 -.003 .058 rot 14 -19 23 Ice | bevel .007 seg 4 | noise .0007 size .012
-
-Jigger: lathe 0,.039 .0105,.039 .0198,.001 .0214,0 .0218,.0012 .0122,.040 .0228,.0745 (.0225,.0752) .0214,.0745 .0106,.0435 0,.0435 at -.1 .04 0 Brass
-
-Bottle: lathe 0,.003 .040,0 (.0446,.004) .045,.01 .045,.17 (.034,.2) .016,.222 .014,.268 .0165,.272 .0165,.284 .0125,.286 .0125,.27 .012,.225 (.032,.2) .042,.17 .042,.008 0,.009 at .1 .42 0 BottleGlass
-BottleWhisky: lathe 0,.0095 .0418,.0085 .0418,.125 0,.125 at .1 .42 0 Whisky
-Cork: cylinder r.0128 h.038 at .1 .42 .286 Cork | bevel .002 seg 2
-Label: cylinder r.0455 h.075 at .1 .42 .085 Paper | shell .0004 open top bottom
-
-Lights/
-Bulb_{1}: sphere r.03 at -1.6 3 0.15 Bulb
-Bulb_{2}: sphere r.05 at -1.1 3.5 0.26 Bulb
-Bulb_{3}: sphere r.02 at -.8 2.6 0.10 Bulb
-Bulb_{4}: sphere r.04 at -.5 3.2 0.21 Bulb
-Bulb_{5}: sphere r.025 at -.25 2.8 0.13 Bulb
-Bulb_{6}: sphere r.06 at .05 3.8 0.29 Bulb
-Bulb_{7}: sphere r.03 at .3 2.7 0.18 Bulb
-Bulb_{8}: sphere r.02 at .55 2.5 0.09 Bulb
-Bulb_{9}: sphere r.045 at .8 3.3 0.23 Bulb
-Bulb_{10}: sphere r.03 at 1.1 2.9 0.12 Bulb
-Bulb_{11}: sphere r.05 at 1.45 3.6 0.28 Bulb
-Bulb_{12}: sphere r.02 at 1.7 2.6 0.16 Bulb
-Bulb_{13}: sphere r.035 at -1.35 2.7 0.22 Bulb
-Bulb_{14}: sphere r.025 at -.95 3 0.33 Bulb
-Bulb_{15}: sphere r.04 at -.15 3.4 0.08 Bulb
-Bulb_{16}: sphere r.02 at .2 2.5 0.25 Bulb
-Bulb_{17}: sphere r.03 at .65 3.1 0.34 Bulb
-Bulb_{18}: sphere r.025 at 1.3 2.5 0.07 Bulb
-Bulb_{19}: sphere r.04 at -.65 2.9 0.05 Bulb
-Bulb_{20}: sphere r.03 at 1 3.7 0.38 Bulb
-
-Key: light area 60 size 1.2x1.2 #ffb066 at -.7 1 .35 aim Glass
-Fill: light area 6 size .6x.6 #a9c4ff at .8 -.4 .3 aim Glass
-Cam: camera 85 at 0 -.7 .13 aim 0 0 .052 | dof Ice 1.8
+scene 960x540 cycles 128 samples lens .7 exposure auto -.15
+world image interior .05 seen .12
+light Key: area 40 size 1x.7 #ffe2c0 at -.9 .5 .5 aim 0 0 .05
+light GlowL: area 30 size .35x.5 #ffcf9a at -.48 .64 .25 aim 0 0 .05
+light GlowR: area 9 size .3x.4 #ffc489 at .42 .5 .25 aim 0 0 .04
+light Glint: area 3 size .1x.24 #fff2e2 at -.07 .6 .6 aim .002 0 .07
+light Fill: area 9 size .6x.6 #a9c6ff at .9 -.45 .5 aim 0 0 .05
+material Table: walnut #4a2c1a rough .3 worn
+Table: planks y 2.6x1.9 wide .115 gap .002 at 0 0 Table
+Under: cube 2.6x1.9x.02 at 0 0 -.06 #0c0907 rough .8
+Glass: lathe 0,0 .039,0 (.0415,.001) .0425,.0035 .0425,.095 on Table at 0 0 glass 1.52 rough 0 | shell .003 open top floor .015 | flute 32 .0014 from .005 to .047 | bevel .0013 seg 4 top
+  Whisky: fill .035 whisky
+Ice: ice .045 at .002 0 .046 rot 14 -10 31
+Drops x6: lathe 0,0 .006,0 (.005,.0011) 0,.0016 scatter .075x.05 gap .004 scale .35..1.1 at .092 -.03 on Table glass 1.33 rough 0
+Jigger: lathe 0,.031 .0065,.031 .0178,0 .019,0 .0088,.0335 (.0082,.0355) .0088,.0375 .0222,.085 .021,.085 .0065,.04 0,.04 on Table at -.098 .03 rot 0 0 20 brushed brass rough .28 | bevel .0004 seg 2
+Bottle: lathe 0,0 .044,0 (.047,.001) .048,.004 .048,.115 (.0425,.134) .025,.1435 (.0165,.149) .0145,.159 .0145,.183 .0165,.184 .0165,.194 on Table at .178 .56 rot 0 0 -9 glass 1.5 rough 0 | shell .003 open top floor .008 | bevel .001 seg 2 top
+  Spirit: fill .118 whisky
+  Stopper: cylinder r.0112 h.02 at 0 0 .185 cork
+  Cap: cylinder r.0165 h.015 at 0 0 .2025 cork | bevel .0015 seg 3
+  Label: cube .09x.0004x.062 at 0 -.0482 .062 paper #e6d8b8 | wrap .0482
+  Band: cube .09x.0003x.006 at 0 -.0486 .038 #5a1d16 rough .6 | wrap .0486
+  Title: text "OLD OAK" .016 extrude .0002 at 0 -.0486 .07 rot 90 0 0 #2a1a10 | wrap .0486
+  Card: plane .088x.115 at 0 .062 .07 rot 90 0 0 glow #ffcf98 1.2 unseen
+Far x20: sphere r.04 scatter view 3..6 scale .4..1.5 glow #ff8c28/#ffa64d/#ffbe78 1..4
+Cam: camera 85 at -.014 -.9 .15 aim -.014 0 .09 | dof Ice 2.5

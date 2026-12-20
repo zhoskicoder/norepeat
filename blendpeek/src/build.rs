@@ -12,12 +12,16 @@ const RUNTIME: &str = include_str!("build_runtime.py");
 pub const SYNTAX: &str = include_str!("syntax.txt");
 /// What that page leaves out, with examples. It is a scene itself.
 pub const MORE: &str = include_str!("more.txt");
+/// How to make a picture that looks like a photo, and the words for it. It is a scene too.
+pub const PHOTO: &str = include_str!("photo.txt");
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// What to make from a plan.
 pub struct Job<'a> {
     pub plan: &'a Value,
+    /// Python that `blendpeek run` was given. A text never has any.
+    pub code: Option<&'a str>,
     /// The `.blend` that the plan changes; without it, a new one is made.
     pub file: Option<&'a Path>,
     /// Folder that image and font paths in the text are relative to.
@@ -28,6 +32,8 @@ pub struct Job<'a> {
     pub render_size: Option<[u32; 2]>,
     pub render_frame: Option<i32>,
     pub render_camera: Option<&'a str>,
+    /// An object to look at from near.
+    pub render_near: Option<&'a str>,
     pub compress: bool,
 }
 
@@ -102,6 +108,16 @@ pub struct Built {
     /// Things that were read differently than written, with their lines.
     pub notes: Vec<Problem>,
     pub shapes: Vec<Shape>,
+    /// What the code of `run` printed.
+    pub said: Vec<String>,
+    /// The exposure that was found for it, if the text doesn't say one.
+    pub exposure: Option<f64>,
+    /// How much lighter or darker the text wants it.
+    pub exposure_by: f64,
+    /// What the picture doesn't show, or only in part.
+    pub beyond: String,
+    /// The light that was found to count as white, in kelvin, for `white auto`.
+    pub white: Option<f64>,
 }
 
 /// A shape that was made, with all its copies.
@@ -118,7 +134,7 @@ impl Shape {
     }
 }
 
-/// `x -1..1, y -0.5..0.5, z 0..1; closed, 1 piece, 2 holes`.
+/// `x -1..1, y -0.5..0.5, z 0..1; closed, 1 piece, 2 holes`, and of a plant `; 46 leaves`.
 fn shape(s: &Value) -> Shape {
     let n = |v: &Value| crate::fmt::num(v.as_f64().unwrap_or(0.0));
     let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
@@ -141,6 +157,9 @@ fn shape(s: &Value) -> Shape {
             }
         }
     }
+    if let Some(n) = s["leaves"].as_u64().filter(|n| *n > 0) {
+        t.push_str(&format!("; {n} leaves"));
+    }
     Shape { names, text: t, materials: list(&s["mats"]) }
 }
 
@@ -152,6 +171,7 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
     let text = |p: &Path| p.to_string_lossy().into_owned();
     let data = json!({
         "plan": job.plan,
+        "code": job.code,
         "file": job.file.map(text),
         "base": text(job.base),
         "outputs": job.outputs.iter().map(|p| text(p)).collect::<Vec<_>>(),
@@ -159,6 +179,7 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
         "render_size": job.render_size,
         "render_frame": job.render_frame,
         "render_camera": job.render_camera,
+        "render_near": job.render_near,
         "compress": job.compress,
     });
     std::fs::write(&input, serde_json::to_vec(&data)?)?;
@@ -168,13 +189,20 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
          except Exception:\n        result = {\"crash\": traceback.format_exc()}\n    \
          with open(target, \"w\", encoding=\"utf-8\") as f:\n        json.dump(result, f)\n";
     std::fs::write(&script, format!("{RUNTIME}{tail}"))?;
-    let out = Command::new(blender)
-        .args(["--background", "--factory-startup", "--python"])
-        .arg(&script)
-        .arg("--")
-        .args([&input, &output])
-        .output()
-        .map_err(|e| format!("can't run {}: {e}", blender.display()))?;
+    let start = || {
+        Command::new(blender)
+            .args(["--background", "--factory-startup", "--python"])
+            .arg(&script)
+            .arg("--")
+            .args([&input, &output])
+            .output()
+            .map_err(|e| format!("can't run {}: {e}", blender.display()))
+    };
+    let mut out = start()?;
+    if !out.status.success() && !output.exists() {
+        // It crashed. Several that start at once can break each other's shaders in the driver, so once more.
+        out = start()?;
+    }
     let result: Value = match std::fs::read(&output) {
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => {
@@ -206,7 +234,15 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
         return Ok(Err(problems));
     }
     let shapes = result["shapes"].as_array().into_iter().flatten().map(shape).collect();
-    Ok(Ok(Built { notes: listed("notes"), shapes }))
+    Ok(Ok(Built {
+        notes: listed("notes"),
+        shapes,
+        said: result["said"].as_array().into_iter().flatten().filter_map(|l| Some(l.as_str()?.to_string())).collect(),
+        exposure: result["exposure"].as_f64(),
+        exposure_by: result["exposure_by"].as_f64().unwrap_or(0.0),
+        beyond: result["beyond"].as_str().unwrap_or_default().to_string(),
+        white: result["white"].as_f64(),
+    }))
 }
 
 /// A Python script that builds the plan in an open Blender, for example through

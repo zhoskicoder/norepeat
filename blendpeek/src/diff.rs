@@ -120,6 +120,9 @@ pub fn facts(s: &Summary) -> Facts {
         put(m, "background scene", sc.background_set.clone().unwrap_or_default());
         put(m, "units", sc.units.clone().unwrap_or_default());
         put(m, "unit scale", sc.unit_scale.map(num).unwrap_or_default());
+        put(m, "exposure", sc.exposure.map(num).unwrap_or_default());
+        put(m, "view", sc.look.clone());
+        put(m, "white", sc.white.map(num).unwrap_or_default());
         put_list(m, "view layers", sc.view_layers.clone());
         put(m, "active", yes(sc.active));
         put(m, "compositor", sc.compositor_group.clone().unwrap_or_default());

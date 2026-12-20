@@ -1,0 +1,57 @@
+stripes striped stripe: .04
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Bands: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@1
+  Inside: Math(GREATER_THAN) | Value[0]<-Bands.Value, Value[1]=@.5
+checks checked checkered chequered checker checkerboard check: .05
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Bands: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@1
+  Band: Math(GREATER_THAN) | Value[0]<-Bands.Value, Value[1]=@.5
+  Rungs: Math(PINGPONG) | Value[0]<-Grid.Y, Value[1]=@1
+  Rung: Math(GREATER_THAN) | Value[0]<-Rungs.Value, Value[1]=@.5
+  Unlike: Math(SUBTRACT) | Value[0]<-Band.Value, Value[1]<-Rung.Value
+  Inside: Math(ABSOLUTE) | Value[0]<-Unlike.Value
+gingham: .015
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Bands: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@1
+  Band: Math(GREATER_THAN) | Value[0]<-Bands.Value, Value[1]=@.5
+  Rungs: Math(PINGPONG) | Value[0]<-Grid.Y, Value[1]=@1
+  Rung: Math(GREATER_THAN) | Value[0]<-Rungs.Value, Value[1]=@.5
+  Crossed: Math(ADD) | Value[0]<-Band.Value, Value[1]<-Rung.Value
+  Inside: Math(MULTIPLY) | Value[0]<-Crossed.Value, Value[1]=.5
+diamonds diamond: .3
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Hand: TexNoise | Vector<-Where.UV, Scale=%7, Detail=1
+  Slip: Math(MULTIPLY_ADD) | Value[0]<-Hand.Factor, Value[1]=@.08, Value[2]<-Grid.X
+  Rising: Math(MULTIPLY_ADD) | Value[0]<-Grid.Y, Value[1]=.7, Value[2]<-Slip.Value
+  Falling: Math(MULTIPLY_ADD) | Value[0]<-Grid.Y, Value[1]=-.7, Value[2]<-Slip.Value
+  Bands: Math(PINGPONG) | Value[0]<-Rising.Value, Value[1]=@.5
+  Rungs: Math(PINGPONG) | Value[0]<-Falling.Value, Value[1]=@.5
+  Nearer: Math(MAXIMUM) | Value[0]<-Bands.Value, Value[1]<-Rungs.Value
+  Inside: Math(GREATER_THAN) | Value[0]<-Nearer.Value, Value[1]=@.462
+dots dotted dot: .04
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Bands: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@.5
+  Rungs: Math(PINGPONG) | Value[0]<-Grid.Y, Value[1]=@.5
+  Corner: CombineXYZ | X<-Bands.Value, Y<-Rungs.Value
+  Inner: VectorMath(LENGTH) | Vector<-Corner.Vector
+  Outer: VectorMath(DISTANCE) | Vector[0]<-Corner.Vector, Vector[1]=(@.5, @.5, 0)
+  Nearer: Math(MINIMUM) | Value[0]<-Inner.Value, Value[1]<-Outer.Value
+  Inside: Math(LESS_THAN) | Value[0]<-Nearer.Value, Value[1]=@.16
+plaid tartan: .12
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Bands: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@1
+  BandWide: Math(GREATER_THAN) | Value[0]<-Bands.Value, Value[1]=@.6
+  BandLine: Math(COMPARE) | Value[0]<-Bands.Value, Value[1]=@.28, Value[2]=@.03
+  Band: Math(ADD) | Value[0]<-BandWide.Value, Value[1]<-BandLine.Value
+  Rungs: Math(PINGPONG) | Value[0]<-Grid.Y, Value[1]=@1
+  RungWide: Math(GREATER_THAN) | Value[0]<-Rungs.Value, Value[1]=@.6
+  RungLine: Math(COMPARE) | Value[0]<-Rungs.Value, Value[1]=@.28, Value[2]=@.03
+  Rung: Math(ADD) | Value[0]<-RungWide.Value, Value[1]<-RungLine.Value
+  Crossed: Math(ADD) | Value[0]<-Band.Value, Value[1]<-Rung.Value
+  Inside: Math(MULTIPLY) | Value[0]<-Crossed.Value, Value[1]=.5
+zigzag chevron: .05
+  Grid: SeparateXYZ | Vector<-Where.UV
+  Peaks: Math(PINGPONG) | Value[0]<-Grid.X, Value[1]=@1
+  Slant: Math(ADD) | Value[0]<-Grid.Y, Value[1]<-Peaks.Value
+  Bands: Math(PINGPONG) | Value[0]<-Slant.Value, Value[1]=@1
+  Inside: Math(GREATER_THAN) | Value[0]<-Bands.Value, Value[1]=@.5

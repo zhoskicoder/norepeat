@@ -307,6 +307,15 @@ fn scene_line(sc: &SceneInfo) -> String {
     if let Some(s) = sc.unit_scale {
         let _ = write!(l, ", unit scale {}", num(s));
     }
+    if let Some(e) = sc.exposure {
+        let _ = write!(l, ", exposure {}", num(e));
+    }
+    if let Some(v) = &sc.view {
+        let _ = write!(l, ", view {v}");
+    }
+    if let Some(k) = sc.white {
+        let _ = write!(l, ", white {}", num(k));
+    }
     l
 }
 
@@ -586,7 +595,7 @@ fn detail_text(d: &DataDetail) -> String {
             }
             s
         }
-        DataDetail::Light { light, power, color, spot_size, size, size_y } => {
+        DataDetail::Light { light, power, color, spot_size, size, size_y, spread } => {
             let mut s = light.clone();
             if light == "sun" {
                 let _ = write!(s, " strength {}", num(*power));
@@ -599,6 +608,11 @@ fn detail_text(d: &DataDetail) -> String {
             if let Some(a) = spot_size {
                 let _ = write!(s, " cone {}deg", num(*a));
             }
+            // How soft its shadows are, if not as Blender makes it.
+            let usual = if light == "sun" { 0.526 } else { 0.1 };
+            if let Some(sz) = size.filter(|s| light != "area" && (s - usual).abs() > 2e-3) {
+                let _ = write!(s, " size {}", num(sz));
+            }
             if light == "area" {
                 if let Some(sz) = size {
                     let _ = write!(s, " size {}", num(*sz));
@@ -606,10 +620,13 @@ fn detail_text(d: &DataDetail) -> String {
                 if let Some(sz) = size_y {
                     let _ = write!(s, "x{}", num(*sz));
                 }
+                if let Some(a) = spread {
+                    let _ = write!(s, " spread {}deg", num(*a));
+                }
             }
             s
         }
-        DataDetail::Camera { projection, lens, ortho_scale, clip } => {
+        DataDetail::Camera { projection, lens, ortho_scale, clip, shift, focus } => {
             let mut s = match (lens, ortho_scale) {
                 (Some(l), _) => format!("{}mm", num(*l)),
                 (_, Some(o)) => format!("ortho scale {}", num(*o)),
@@ -617,6 +634,16 @@ fn detail_text(d: &DataDetail) -> String {
             };
             if (clip[0] - 0.1).abs() > 1e-6 || (clip[1] - 100.0).abs() > 1e-6 && (clip[1] - 1000.0).abs() > 1e-6 {
                 let _ = write!(s, " clip {}-{}", num(clip[0]), num(clip[1]));
+            }
+            if let Some([x, y]) = shift {
+                let _ = write!(s, " shift {} {}", num(*x), num(*y));
+            }
+            if let Some(f) = focus {
+                let on = f.object.as_ref().map_or_else(|| format!("{}m", num(f.distance.unwrap_or(0.0))), |o| q(o));
+                let _ = write!(s, " dof {on} {}", num(f.fstop));
+                if let Some(b) = f.blades {
+                    let _ = write!(s, " blades {b}");
+                }
             }
             s
         }

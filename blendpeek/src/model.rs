@@ -101,6 +101,17 @@ pub struct SceneInfo {
     pub units: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit_scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f64>,
+    /// How light becomes a picture, if neither as in a new file nor as `blendpeek build` sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// The same, also if it is one of these, for comparing files.
+    #[serde(skip)]
+    pub look: String,
+    /// The temperature of its white balance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub white: Option<f64>,
     pub view_layers: Vec<String>,
     pub collection: CollectionNode,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -182,7 +193,7 @@ pub struct ObjectInfo {
     /// Size of the base mesh times scale (before modifiers).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<[f64; 3]>,
-    /// `hidden` (eye icon in the view layer), `hide_viewport`, `hide_render`, `hide_select`.
+    /// `hidden` (eye icon in the view layer), `hide_viewport`, `hide_render`, `hide_select`, `unseen` (by the camera).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -246,6 +257,19 @@ pub struct ConstraintInfo {
     pub muted: bool,
 }
 
+/// What a camera with depth of field is focused on.
+#[derive(Debug, Clone, Serialize)]
+pub struct Focus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    /// If it isn't on an object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+    pub fstop: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blades: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DataDetail {
@@ -261,6 +285,9 @@ pub enum DataDetail {
         /// The other side of an area light that isn't square or round.
         #[serde(skip_serializing_if = "Option::is_none")]
         size_y: Option<f64>,
+        /// How far the light of an area light spreads, if not to all sides.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spread: Option<f64>,
     },
     Camera {
         projection: String,
@@ -269,6 +296,10 @@ pub enum DataDetail {
         #[serde(skip_serializing_if = "Option::is_none")]
         ortho_scale: Option<f64>,
         clip: [f64; 2],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shift: Option<[f64; 2]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        focus: Option<Focus>,
     },
     Curve {
         splines: usize,
@@ -912,6 +943,17 @@ impl<'a> Builder<'a> {
 
         let unit_system = sc.int("unit.system").unwrap_or(1);
         let unit_scale = sc.float("unit.scale_length").filter(|s| (*s - 1.0).abs() > 1e-6).map(round6);
+        let exposure = sc.float("view_settings.exposure").filter(|e| e.abs() > 1e-3).map(round6);
+
+        let set = |path: &str| sc.string(path).filter(|s| !s.is_empty()).unwrap_or_default();
+        let (view, look) = (set("view_settings.view_transform"), set("view_settings.look"));
+        let plain = look.is_empty() || look == "None";
+        let usual = view == "AgX" && (plain || look.ends_with("Medium High Contrast"));
+        let look = if plain { view } else { format!("{view}, look {look:?}") };
+        let view = Some(look.clone()).filter(|l| !usual && !l.is_empty());
+        let white = (sc.int("view_settings.flag").unwrap_or(0) & 4 != 0)
+            .then(|| sc.float("view_settings.temperature").map(round6))
+            .flatten();
 
         let mut strips = Vec::new();
         if let Some(ed) = sc.deref("ed") {
@@ -950,6 +992,10 @@ impl<'a> Builder<'a> {
                 _ => None,
             },
             unit_scale,
+            exposure,
+            view,
+            look,
+            white,
             view_layers: view_layers.iter().filter_map(|v| v.string("name")).collect(),
             collection,
             strips,
@@ -1076,6 +1122,10 @@ impl<'a> Builder<'a> {
         }
         if vis & 2 != 0 {
             flags.push("hide_select");
+        }
+        // Not by the camera, only in mirrors and through glass. Lamps are that way from the start.
+        if vis & 8 != 0 && kind != "light" {
+            flags.push("unseen");
         }
 
         let parent = self.ids.name_at(ob.ptr("parent"));
@@ -1344,6 +1394,7 @@ impl<'a> Builder<'a> {
                         .float("area_sizey")
                         .map(round6)
                         .filter(|_| t == 4 && matches!(d.int("area_shape"), Some(1 | 5))),
+                    spread: d.float("area_spread").map(deg).filter(|s| t == 4 && *s < 179.9),
                 }
             }
             "camera" => {
@@ -1362,6 +1413,17 @@ impl<'a> Builder<'a> {
                         round6(d.float("clip_start|clipsta").unwrap_or(0.1)),
                         round6(d.float("clip_end|clipend").unwrap_or(100.0)),
                     ],
+                    shift: Some(["shiftx", "shifty"].map(|k| round6(d.float(k).unwrap_or(0.0))))
+                        .filter(|s| *s != [0.0; 2]),
+                    focus: (d.int("dof.flag").unwrap_or(0) & 1 != 0).then(|| {
+                        let object = d.deref("dof.focus_object").and_then(|o| o.id_name());
+                        Focus {
+                            distance: d.float("dof.focus_distance").map(round6).filter(|_| object.is_none()),
+                            object,
+                            fstop: round6(d.float("dof.aperture_fstop").unwrap_or(2.8)),
+                            blades: d.int("dof.aperture_blades").filter(|b| *b > 0),
+                        }
+                    }),
                 }
             }
             "curve" | "surface" | "text" => DataDetail::Curve {
