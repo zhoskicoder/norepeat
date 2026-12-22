@@ -1,0 +1,10 @@
+{
+  "name": "norepeat-skills",
+  "version": "0.8.0",
+  "description": "Two skills that save tokens: short rules for working with less text and fewer turns, and a page that lets Claude build Blender scenes from short text with blendpeek, a free program you install yourself.",
+  "author": { "name": "zhoskicoder" },
+  "homepage": "https://github.com/zhoskicoder/norepeat",
+  "repository": "https://github.com/zhoskicoder/norepeat",
+  "license": "MIT",
+  "keywords": ["tokens", "context", "blender", "skills"]
+}

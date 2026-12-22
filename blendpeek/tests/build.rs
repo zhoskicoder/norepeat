@@ -302,7 +302,7 @@ fn builds_the_page_about_photos() {
         assert!(s.contains(want), "no {want:?} in\n{s}");
     }
     let said = text(&blendpeek(&["build", src, "-o", "s.blend", "-f"], &d.0).stdout);
-    assert!(said.contains(" fits its light, -0.7 is yours"), "{said}");
+    assert!(said.contains(" that fits its light, and your -0.7"), "{said}");
 }
 
 #[test]
@@ -326,6 +326,15 @@ fn a_drink_takes_the_shape_of_its_glass() {
     assert!(a < -0.38 && a > -0.385 && b == -a, "a little into the wall, not through it: {first}");
     let (a, b) = span(&line(&first, "Juice"), "z");
     assert!((0.018..0.02).contains(&a) && (0.521..0.523).contains(&b), "higher only at the wall: {first}");
+    // As a part of what it holds, which is half of the height in a straight glass, .98 on a floor at .02, and more in one
+    // that is a cone: there half is at the third root of it. Full is a little below the rim.
+    let (_, top) = span(&line(&made(&format!("{glass}\n  Juice: fill 50% juice")), "Juice"), "z");
+    assert!((0.511..0.513).contains(&top), "{top}");
+    let (_, top) = span(&line(&made(&format!("{glass}\nJuice: fill Glass 100% juice")), "Juice"), "z");
+    assert!((0.96..0.99).contains(&top), "{top}");
+    let cone = "Glass: lathe 0,0 .4,1 (.39,1.01) .38,1 0,.05";
+    let (_, top) = span(&line(&made(&format!("{cone}\nJuice: fill Glass 50% juice")), "Juice"), "z");
+    assert!((0.79..0.84).contains(&top), "{top}");
     // Soil is flat, and without a material it is water.
     assert!(line(&made(&format!("{glass}\n  Soil: fill .5 soil")), "Soil").contains("z 0.019..0.52"));
     // A pond is dark, but not the water in a glass.
@@ -355,6 +364,11 @@ fn a_drink_takes_the_shape_of_its_glass() {
     for (src, want) in [
         ("Juice: fill .08 juice", "line 1: fill goes under what it is in"),
         ("A: cube\nJuice: fill B .08 juice", "line 2: no 'B' to fill"),
+        ("A: cube\n  Juice: fill 120% juice", "line 2: '120%' isn't how full it is; write 1% to 100%"),
+        (
+            "A: cube\nJuice: fill 50% juice",
+            "line 2: fill goes under what it is in, indented, or names it: fill Glass 50%",
+        ),
         ("A: cube\n  Juice: fill juice", "line 2: fill needs how deep it is"),
         ("A: cube\n  Juice: fill .1 juice", "line 2: 'A' has no hollow that is open at the top"),
         ("A: cube .1 | shell .01 open top\n  Juice: fill .2", "line 2: 'A' is only 0.09 deep inside"),
@@ -727,7 +741,9 @@ fn plants_have_their_height_and_leaves() {
     for (name, size) in rocks {
         for (axis, long) in ["x", "y", "z"].into_iter().zip(size) {
             let (a, b) = span(line(name), axis);
-            assert!((b - a - long).abs() < 0.003, "{axis} of {}", line(name));
+            // The foot of the cliff is cut off, where it is widest.
+            let less = if name == "Cliff" && axis != "z" { 0.2 } else { 0.003 };
+            assert!(b - a < long + 0.003 && b - a > long - less, "{axis} of {}", line(name));
         }
     }
     assert!(line("Cliff").ends_with("closed, 1 piece"), "{}", line("Cliff"));
@@ -831,7 +847,123 @@ fn an_edit_fits_the_exposure_only_when_told_to() {
     let out = text(&blendpeek(&["edit", "s.blend", "A: #444"], &d.0).stdout);
     assert!(!out.contains("exposure"), "{out}");
     let out = text(&blendpeek(&["edit", "s.blend", "scene exposure auto"], &d.0).stdout);
-    assert!(out.contains("exposure set 1.6"), "{out}");
+    assert!(out.contains("exposure set 5.3"), "{out}");
+}
+
+#[test]
+fn a_sofa_is_one_word() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("sofa");
+    let src = "Sofa: sofa 2.2x.95x.85 at 1 2 fabric #b9b0a2\nThree: couch 2.6x.95x.85 seats 3 at 1 4\nChair: sofa .9x.88 h.82 at -1 0";
+    let out = blendpeek(&["build", src, "-o", "s.blend"], &d.0);
+    let made = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let line = |name: &str| made.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap().to_string();
+    // It is as large as the text says, stands on the ground and is where it was put.
+    for (name, axis, low, high) in [
+        ("Sofa", "x", -0.1, 2.1),
+        ("Sofa", "y", 1.525, 2.475),
+        ("Sofa", "z", 0.0, 0.85),
+        ("Three", "x", -0.3, 2.3),
+        ("Chair", "x", -1.45, -0.55),
+        ("Chair", "z", 0.0, 0.82),
+    ] {
+        let (a, b) = span(&line(name), axis);
+        assert!((a - low).abs() < 0.04 && (b - high).abs() < 0.04, "{name} {axis} {low}..{high}: {made}");
+    }
+    let s = text(&blendpeek(&["s.blend"], &d.0).stdout);
+    for want in ["mats fabric #b9b0a2, walnut", "mats fabric, walnut"] {
+        assert!(s.contains(want), "no {want:?} in\n{s}");
+    }
+    let out = blendpeek(&["build", "Sofa: sofa 2x.9x.8 seats 40", "-o", "t.blend"], &d.0);
+    assert!(text(&out.stdout).contains("'seats' takes 1 to 12") || text(&out.stderr).contains("'seats' takes 1 to 12"));
+}
+
+#[test]
+fn the_grain_of_wood_fits_small_things() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("grain");
+    built(&d, "Board: cube 1x.5x.02 oak\nPawn: cube .03x.03x.09 maple\nKnob: cube .09 pine 1\nBig: cube 2 at 5 0 0 ash\nLeg: cube .05 at 5 0 3 ash");
+    let code =
+        "for m in D.materials: print(m.name, round(1 / m.node_tree.nodes['Size'].inputs['Scale'].default_value, 2))";
+    let s = said(&d, code);
+    // A small thing by itself, but not where the text has a number, or where something large has the same wood.
+    for want in ["oak 1.0", "maple 0.18", "pine 1 1.0", "ash 1.0"] {
+        assert!(s.contains(want), "no {want:?} in\n{s}");
+    }
+}
+
+#[test]
+fn a_picture_says_how_dark_it_is_and_how_large_the_thing_is() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("tone");
+    let src = "scene cycles 8 samples exposure 0\nworld #fff 1\nTable: plane 4x4 #777\nGlass: cylinder r.04 h.1 at 0 0 .05 glass\n\
+               Ice: cube .03 at 0 0 .05 glass 1.31\nPole: cylinder r.01 h.3 at .1 .05 .15 #888\ncamera 85 at 0 -.8 .1 aim 0 0 .05 dof Ice 3";
+    let out = blendpeek(&["build", src, "-o", "s.blend", "--render", "s.png", "--render-size", "320x180"], &d.0);
+    let said = text(&out.stdout);
+    // The focus is on the ice, so the picture is about the glass that it is in.
+    let line =
+        said.lines().find(|l| l.starts_with("middle tone ")).unwrap_or_else(|| panic!("{said}{}", text(&out.stderr)));
+    assert!(line.contains("% black; Glass is ") && line.ends_with("% as high as the picture"), "{line}");
+    let high: f64 = line.split("Glass is ").nth(1).unwrap().split('%').next().unwrap().parse().unwrap();
+    assert!((45.0..65.0).contains(&high), "{line}");
+}
+
+#[test]
+fn weak_lights_are_as_good_as_strong_ones() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("weak");
+    let tone = |light: &str| -> f64 {
+        let src = format!(
+            "scene cycles 8 samples exposure auto\nStreet: plane 20x20 #777\nWall: cube 20x.2x6 at 0 4 3 #8a5a45\nlight point {light} at -1 2 3\ncamera 30 at 2 -6 1.6 aim 0 4 2"
+        );
+        let out =
+            blendpeek(&["build", &src, "-o", "s.blend", "-f", "--render", "s.png", "--render-size", "240x135"], &d.0);
+        let said = text(&out.stdout);
+        let line = said
+            .lines()
+            .find(|l| l.starts_with("middle tone "))
+            .unwrap_or_else(|| panic!("{said}{}", text(&out.stderr)));
+        line["middle tone ".len()..].split('%').next().unwrap().parse().unwrap()
+    };
+    let (strong, weak) = (tone("400"), tone("2"));
+    assert!(strong > 20.0 && weak > 0.6 * strong, "{strong} {weak}");
+}
+
+#[test]
+fn a_pillow_on_a_sofa_leans_at_its_back() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("lean");
+    let src = "Sofa: sofa 2.2x.95x.85 at 1 2 0\nA: pillow .5x.5x.16 at .3 2 on Sofa linen\nB: pillow .4x.4x.14 at .5 2 on Sofa rot 0 0 -8 wool\n\
+               C: pillow .5x.5x.16 at 1.9 2 on Sofa\nChair: sofa .9x.9x.85 at 5 0 0 rot 0 0 90\nD: pillow .4x.4x.14 at 5 0 on Chair\n\
+               Bed: cube 1x2x.5 at -3 0 .25\nE: pillow .6x.4x.14 at -3 .5 on Bed\nF: pillow .5x.5x.16 at 1 1.6 on Sofa rot 60 0 0";
+    let out = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
+    let part = |n: &str, axis: &str| {
+        span(out.lines().find(|l| l.starts_with(&format!("{n}: "))).unwrap_or_else(|| panic!("{out}")), axis)
+    };
+    // They stand on the seat and reach the back, but not into it, and the second one leans at the first.
+    let (a, b, c) = (part("A", "y"), part("B", "y"), part("C", "y"));
+    for n in ["A", "B", "C", "D"] {
+        let z = part(n, "z");
+        assert!((0.4..0.48).contains(&z.0) && z.1 - z.0 > 0.36, "{n}: {out}");
+    }
+    assert!((2.0..2.2).contains(&a.1) && (2.0..2.2).contains(&c.1) && b.1 < a.1 - 0.05, "{out}");
+    // Beside the arm, not in it, and on a chair that is turned it leans the other way.
+    assert!(part("C", "x").1 < 1.92, "{out}");
+    let chair = part("D", "x");
+    assert!(chair.1 - chair.0 < 0.3 && chair.0 > 4.85 && chair.1 < 5.2, "{out}");
+    // On a bed it lies, and with a tilt of its own it stays as it is.
+    assert!(part("E", "z") == (0.5, 0.64) && part("F", "y").0 < 1.5, "{out}");
 }
 
 #[test]
@@ -845,9 +977,9 @@ fn the_glow_of_the_lens_follows_the_exposure() {
         let s = text(&blendpeek(&["nodes", "s.blend", "nodegroup:Lens"], &d.0).stdout);
         assert!(s.contains(&format!("Threshold={want},")), "no {want} in\n{s}");
     };
-    glows_from("0.75");
-    blendpeek(&["edit", "s.blend", "scene exposure 2"], &d.0);
-    glows_from("0.375");
+    glows_from("2");
+    blendpeek(&["edit", "s.blend", "scene exposure 3"], &d.0);
+    glows_from("0.5");
     // What somebody has set by hand stays, unless the exposure is changed.
     let code = "for n in D.node_groups['Lens'].nodes:\n    if 'Threshold' in n.inputs: n.inputs['Threshold'].default_value = 7";
     blendpeek(&["run", "s.blend", code], &d.0);
@@ -870,9 +1002,10 @@ fn hidden_cards_light_without_a_shadow_and_lights_stay_where_they_are() {
     let src = "Card: plane .1 at 0 0 1 glow #fff 2 unseen\nBlock: cube .1 at 1 0 1 #c33 unseen\nFloor: plane 4x4\n\
                Far x8: sphere r.02 scatter view 4..6 glow #ffa04a 2\nlight sun 3\nCam: camera 50 at 0 -5 2 aim 0 4 1";
     built(&d, src);
-    let flags = "print([(D.objects[n].visible_camera, D.objects[n].visible_shadow) for n in ('Card', 'Block')])";
+    // A card is seen through glass, but a tree outside that is only there for its shadow is not to stand in the window.
+    let flags = "print([(o.visible_camera, o.visible_shadow, o.visible_transmission) for o in map(D.objects.get, ('Card', 'Block'))])";
     let s = said(&d, flags);
-    assert!(s.contains("[(False, False), (False, True)]"), "{s}");
+    assert!(s.contains("[(False, False, True), (False, True, False)]"), "{s}");
     let at = "print('at', sorted((o.name, *(round(v, 3) for v in o.location)) for o in D.objects if o.name.startswith('Far')))";
     let places = |s: &str| -> Vec<String> {
         let line = s.lines().find(|l| l.contains("at [")).unwrap_or_else(|| panic!("{s}"));
@@ -880,9 +1013,9 @@ fn hidden_cards_light_without_a_shadow_and_lights_stay_where_they_are() {
     };
     let before = places(&said(&d, at));
     assert_eq!(before.len(), 8, "{before:?}");
-    blendpeek(&["edit", "s.blend", "Card: visible"], &d.0);
+    blendpeek(&["edit", "s.blend", "Card: visible\nBlock: visible"], &d.0);
     let s = said(&d, flags);
-    assert!(s.contains("[(True, True), (False, True)]"), "{s}");
+    assert!(s.contains("[(True, True, True), (True, True, True)]"), "{s}");
     // A wall before half of the picture moves only the lights that were behind it.
     blendpeek(&["build", &format!("{src}\nWall: cube 3x.1x4 at -1.6 -1 2"), "-o", "s.blend", "-f"], &d.0);
     let after = places(&said(&d, at));
@@ -900,7 +1033,7 @@ fn a_drink_stands_on_the_thick_base_of_a_glass_with_grooves() {
     let src = "Glass: lathe 0,0 .0385,0 (.0413,.0012) .0425,.004 .0425,.095 glass | shell .003 open top floor .015 | \
                bevel .0013 seg 4 top | flute 36 .0014 from .005 to .047\n  Rye: fill .03 whisky";
     let s = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
-    assert!(s.contains("Rye: x -0.04..0.04, y -0.04..0.04, z 0.015..0.047"), "{s}");
+    assert!(s.contains("Rye: x -0.0397..0.0397, y -0.0397..0.0397, z 0.0149..0.0466"), "{s}");
 }
 
 #[test]
@@ -932,8 +1065,8 @@ fn steps_written_around_an_outline_go_where_it_goes_and_turn_with_it() {
                  cut sphere r.0008 at .0137 ±.0028 .0425 | cut x10 sphere r.0021 ring .0114 at 0 0 .09";
     let src = format!("At: {piece} | {steps}\nFar: {piece} at .0665 -.0665 .0113 rot 0 0 90 | {steps}");
     let s = text(&blendpeek(&["build", &src, "-o", "s.blend"], &d.0).stdout);
-    assert!(s.contains("At: x -0.016..0.015, y -0.015..0.015, z 0..0.06; closed, 1 piece"), "{s}");
-    assert!(s.contains("Far: x 0.051..0.082, y -0.083..-0.051, z 0.011..0.072; closed, 1 piece"), "{s}");
+    assert!(s.contains("At: x -0.0163..0.0155, y -0.0155..0.0155, z 0..0.0605; closed, 1 piece"), "{s}");
+    assert!(s.contains("Far: x 0.051..0.082, y -0.0828..-0.051, z 0.0113..0.0718; closed, 1 piece"), "{s}");
     assert!(!s.contains("first shape"), "{s}");
     assert_eq!(s.matches("is outside the part").count(), 2, "{s}");
 }
@@ -989,14 +1122,14 @@ fn light_things_stay_light_and_warm_light_a_bit_warm() {
              camera 50 at 0 0 5 aim 0 0 0"
         );
         let out = text(&blendpeek(&["build", &src, "-o", "s.blend", "-f"], &d.0).stdout);
-        let line = out.lines().find(|l| l.contains(" fit its light")).unwrap_or_else(|| panic!("{out}")).to_string();
-        let after = |w: &str| {
-            line.split(w)
+        let s = said(&d, "print('white %.0f.' % C.scene.view_settings.white_balance_temperature)");
+        let after = |s: &str, w: &str| {
+            s.split(w)
                 .nth(1)
-                .and_then(|r| r.split([' ', ';']).next()?.parse::<f64>().ok())
-                .unwrap_or_else(|| panic!("{line}"))
+                .and_then(|r| r.split([' ', ';', '\n']).next()?.trim_end_matches('.').parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("{s}"))
         };
-        (after("exposure "), after("white "))
+        (after(&out, "exposure "), after(&s, "white "))
     };
     // A wall is 50 times darker than the other one, and not made the same gray.
     let (light, dark, red) = (fits("#eee", "#fff"), fits("#222", "#fff"), fits("#c33", "#fff"));
@@ -1008,6 +1141,24 @@ fn light_things_stay_light_and_warm_light_a_bit_warm() {
     // Most of the tint of a lamp goes.
     let (warm, warm_red) = (fits("#eee", "#ffb46b").1, fits("#c33", "#ffb46b").1);
     assert!(warm > 4000.0 && warm < 5200.0 && (warm - warm_red).abs() < 150.0, "{warm} {warm_red}");
+    // So does the pink in it, or white walls would be mauve. Blue light stays what it is.
+    let tint = |light: &str| -> f64 {
+        fits("#eee", light);
+        let s = said(&d, "print('tint %.1f.' % C.scene.view_settings.white_balance_tint)");
+        s.split("tint ")
+            .nth(1)
+            .and_then(|t| t.split(". ").next()?.split('\n').next()?.trim_end_matches('.').parse().ok())
+            .unwrap()
+    };
+    let (day, pink, blue) = (tint("#fff"), tint("#ffc4b4"), tint("#5a80ff"));
+    assert!((day - 10.0).abs() < 2.0 && pink < 3.0 && (blue - 10.0).abs() < 0.2, "{day} {pink} {blue}");
+    // Also if the text says which light is white.
+    built(&d, "scene cycles 16 samples white 4500\nWall: plane 9x9 #eee rough 1\nlight sun 3 #ffc4b4 rot 30 0 0\ncamera 50 at 0 0 5 aim 0 0 0");
+    let s = said(
+        &d,
+        "v = C.scene.view_settings\nprint('white %.0f' % v.white_balance_temperature, v.white_balance_tint < 3)",
+    );
+    assert!(s.contains("white 4500 True"), "{s}");
 }
 
 #[test]
@@ -1139,4 +1290,340 @@ fn cushions_and_leaves() {
     // Only the ends of a cylinder are flat sides, not the strips around it.
     let stool = blendpeek(&["build", "B: cylinder r.3 h.4 | puff .05", "-o", "b.blend"], &d.0);
     assert!(text(&stool.stdout).contains("z -0.25..0.25; closed, 1 piece"), "{}", text(&stool.stdout));
+}
+
+#[test]
+fn trees_have_names_and_a_wood_is_not_one_tree_many_times() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("trees");
+    let src = "Fir: tree spruce h6\nNut: tree walnut h5 at 9 0 0\nWhite: tree birch h6 at 18 0 0\nWood x9: tree pine h5 scatter 30x30 at 60 0 0\n\
+               Two x4: tree pine h4 at 0 40 0 step 6 0 0\nLeg: cube .05x.05x.7 at 0 -5 .35 walnut";
+    let info = built(&d, src);
+    assert!(info.contains("Fir") && info.contains("White"), "{info}");
+    let code = "for n in ('Fir', 'Nut', 'White', 'Leg'):\n    print(n, [m.name for m in D.objects[n].data.materials])\n\
+                for n in ('Wood', 'Two'):\n    print(n, len({o.data for o in D.objects if o.name.split('.')[0] == n}))\n\
+                f = D.objects['Fir']; print('slim', f.dimensions.x < .6 * f.dimensions.z, 'high', 5.7 < f.dimensions.z < 6.3)";
+    let s = said(&d, code);
+    // A tree of walnut has green leaves, a leg of it is wood.
+    assert!(s.contains("Leg ['walnut']") && !s.lines().any(|l| l.starts_with("Nut") && l.contains("walnut")), "{s}");
+    assert!(s.contains("Wood 3") && s.contains("Two 1") && s.contains("slim True high True"), "{s}");
+    let out = blendpeek(&["build", "tree foo h5", "-o", "t.blend"], &d.0);
+    assert!(text(&out.stderr).contains("it can be spruce, pine, birch or olive"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn land_goes_down_to_the_water_and_mist_is_no_wall() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("land");
+    let src = "scene cycles 8 samples\nworld sky -3 rot 90\nLand: hills 40x30x1.2 at 0 20 0 grass\nLake: plane 400x400 at 0 0 0 lake\n\
+               Mist: cube 60x60x9 at 0 10 4.5 mist 80\nBall: sphere r.6 on Land at 0 14 #c33\nCam: camera 50 at 0 -6 1.6 aim Ball dof Ball 4";
+    let out = blendpeek(&["build", src, "-o", "s.blend", "--render", "s.png", "--render-size", "240x135"], &d.0);
+    let said_ = text(&out.stdout);
+    let land =
+        said_.lines().find(|l| l.starts_with("Land: ")).unwrap_or_else(|| panic!("{said_}{}", text(&out.stderr)));
+    let z = span(land, "z");
+    assert!(z.0 < -0.1 && (z.1 - 1.2).abs() < 0.01, "{land}");
+    // The camera sees the ball through the mist, and what it is about comes first.
+    assert!(said_.contains("Ball is ") && said_.starts_with("built s.blend") || said_.contains("\nBall: "), "{said_}");
+    assert!(said_.lines().nth(1).unwrap().starts_with("Ball: "), "{said_}");
+    // The sky after sunset is not burnt out, though the land under it is dark.
+    let code = "im = D.images.load(bpy.path.abspath('//s.png')); w, h = im.size\n\
+                p = im.pixels[:]; v = sorted(max(p[4 * (y * w + x):4 * (y * w + x) + 3]) for y in range(h - 20, h) for x in range(0, w, 3))\n\
+                print('sky', .3 < v[len(v) // 2] < .97)\nm = D.materials['mist 80'].node_tree\n\
+                o = next(n for n in m.nodes if n.type == 'OUTPUT_MATERIAL'); print('air', o.inputs['Volume'].is_linked, o.inputs['Surface'].is_linked)";
+    let s = said(&d, code);
+    assert!(s.contains("sky True") && s.contains("air True False"), "{s}");
+    let out = blendpeek(&["build", "hills 90x70", "-o", "t.blend"], &d.0);
+    assert!(text(&out.stderr).contains("hills 90x70x1"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_child_can_stand_on_something_too() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("on");
+    let src = "Ground: cube 10x10x.2 at 0 0 .1\nHouse: cube 4x4x1 on Ground at 1 2 rot 0 0 20\n  Table: cube 1x1x.5 on House at 0 0\n  Lamp: sphere r.1 on Table at .2 .1\n  \
+               Cup: cylinder r.04 h.1 on Table at -.2 .1 .3\n  Post: cylinder r.05 h2 on 0 at 1.5 1.5\nBall: sphere r.2 on Table at 1 2";
+    let out = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
+    let part =
+        |n: &str| span(out.lines().find(|l| l.starts_with(&format!("{n}: "))).unwrap_or_else(|| panic!("{out}")), "z");
+    let all = ["House", "Table", "Lamp", "Cup", "Post", "Ball"].map(part);
+    assert_eq!(all, [(0.2, 1.2), (1.2, 1.7), (1.7, 1.9), (1.95, 2.05), (0.7, 2.7), (1.7, 2.1)], "{out}");
+    let out = blendpeek(&["build", "A: cube 1 on B\n  B: cube 1 on A", "-o", "t.blend"], &d.0);
+    assert!(text(&out.stderr).contains("'on' goes in a circle"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn smooth_wood_is_varnished_and_bent_text_stays_outside() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("varnish");
+    let src = "King: cylinder r.02 h.09 at 0 0 .045 boxwood rough .3\nBoard: cube 1x.3x.02 at 1 0 0 oak rough .55\nRing: cylinder r.0237 h.02 at 0 1 .01\n\
+               Up: text \"10 5 3 2 1.5 1.2 1 m\" .0028 extrude .00004 at 0 .9763 .015 rot 90 0 0 | wrap .0237\nLoop: torus y .034 .0028 at 2 0 1";
+    let info = built(&d, src);
+    assert!(info.contains("Loop"), "{info}");
+    let code = "for m in ('boxwood rough .3', 'oak rough .55'):\n    b = next(n for n in D.materials[m].node_tree.nodes if n.type == 'BSDF_PRINCIPLED')\n    \
+                print('coat', round(b.inputs['Coat Weight'].default_value, 2))\n\
+                o = D.objects['Up']; r = [((o.matrix_world @ v.co).x ** 2 + ((o.matrix_world @ v.co).y - 1) ** 2) ** .5 for v in o.data.vertices]\n\
+                print('outside', min(r) > .0236, max(r) < .0238)\nl = D.objects['Loop'].dimensions; print('stands', l.y < .01 < l.z)";
+    let s = said(&d, code);
+    assert!(s.contains("coat 1.0\ncoat 0.0\noutside True True\nstands True"), "{s}");
+}
+
+#[test]
+fn clouds_are_lit_by_the_sun_and_never_hide_it() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("clouds");
+    let out = blendpeek(&["build", "world #89a clouds .3\nA: cube", "-o", "no.blend"], &d.0);
+    assert!(format!("{}{}", text(&out.stdout), text(&out.stderr)).contains("clouds go with a sky"));
+    built(&d, "world sky 24 rot 200 clouds .4\nA: cube");
+    let code = "w = D.worlds[0].node_tree.nodes\ns = w['Sky']\nv = w['Away'].inputs[1].default_value\n\
+                print('begins %.2f' % w['Cover'].inputs['From Min'].default_value, 'high %.2f' % v[2], \
+                'gap', w['Gap'].inputs['To Min'].default_value, w['Gap'].inputs['To Max'].default_value, \
+                'warm %.2f' % (w['Lining'].inputs[7].default_value[0] / w['Lining'].inputs[7].default_value[2]))";
+    let s = said(&d, code);
+    // The sine of 24 degrees; at the sun itself there is no cloud; by day they are nearly white.
+    assert!(s.contains("begins 0.49 high 0.41 gap 1.0 0.0 warm 1.0"), "{s}");
+    // Fewer of them, and in the evening they are pink. The sun has moved, and with it the gap.
+    let out = blendpeek(&["edit", "s.blend", "world sky -2 clouds .2"], &d.0);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let s = said(&d, code);
+    assert!(s.contains("begins 0.55 high -0.03") && s.contains("warm 2."), "{s}");
+}
+
+#[test]
+fn a_row_of_books_fills_its_space() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("books");
+    let out = blendpeek(&["build", "Row: books", "-o", "no.blend"], &d.0);
+    assert!(format!("{}{}", text(&out.stdout), text(&out.stderr)).contains("books need the space"));
+    let src = "Shelf: cube 1x.3x.02 at 0 0 1\nRow: books .9x.2x.28 on Shelf\nOther x2: books .9x.2x.28 at ±2 0 on Shelf #7c2f22/#d9ccb0";
+    let s = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
+    let row = s.lines().find(|l| l.starts_with("Row:")).unwrap_or_else(|| panic!("{s}"));
+    let (a, b) = span(row, "x");
+    let (low, high) = span(row, "z");
+    assert!((b - a) > 0.86 && (b - a) < 0.905 && (low - 1.01).abs() < 0.003 && high < 1.292 && high > 1.2, "{s}");
+    let code = "R = [o for o in D.objects if o.name.startswith(('Row', 'Other'))]\n\
+                print('rows', len(R), 'meshes', len({o.data for o in R}), 'covers', len(D.objects['Row'].data.materials))\n\
+                print('own colors', [m.name[:1] for m in D.objects['Other'].data.materials][:2])";
+    let s = said(&d, code);
+    assert!(s.contains("rows 3 meshes 3"), "{s}");
+}
+
+#[test]
+fn far_hills_can_be_wooded_and_stones_lie_deep_in_a_meadow() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("far");
+    let src = "Land: hills 60x40x1 at 0 20 grass | pile .3\nFar: hills 300x120x40 at 0 300 #25301f | pile 12\n\
+               Stone: rock 1x.8x.5 at 0 20 on Land\nFloor: cube 4x4x.1 at 100 0 0\nSlab: rock 1x.8x.5 at 100 0 on Floor";
+    let s = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
+    assert!(s.contains("Stone:"), "{s}");
+    let code = "deps = C.evaluated_depsgraph_get()\n\
+                trees = [(i.object.name, i.object.dimensions.z) for i in deps.object_instances if i.is_instance and i.object.name.startswith('Spruce')]\n\
+                print('trees', len(trees) > 1000, 'kinds', len({n for n, _ in trees}), 'high', round(max(h for _, h in trees)))\n\
+                print('hairs', [p.name for p in D.objects['Land'].particle_systems], [p.name for p in D.objects['Far'].particle_systems])\n\
+                def low(n):\n    o = D.objects[n]\n    return min((o.matrix_world @ v.co).z for v in o.data.vertices)\n\
+                hit = D.objects['Land'].ray_cast(D.objects['Land'].matrix_world.inverted() @ Vector((0, 20, 50)), (0, 0, -1))[1]\n\
+                ground = (D.objects['Land'].matrix_world @ hit).z\n\
+                print('stone %.2f slab %.2f' % (ground - low('Stone'), .05 - low('Slab')))";
+    let s = said(&d, code);
+    assert!(s.contains("trees True kinds 4 high 14"), "{s}");
+    assert!(s.contains("'Stalks'"), "{s}");
+    let deep = |name: &str| -> f64 {
+        let rest = s.split_once(&format!("{name} ")).unwrap_or_else(|| panic!("no {name} in {s}")).1;
+        rest.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    assert!(deep("stone") > 0.05 && deep("slab").abs() < 0.01, "{s}");
+}
+
+#[test]
+fn mist_goes_a_bit_into_the_ground_and_only_once() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("mist");
+    built(&d, "Lake: plane 90x90 lake\nFog: cube 80x80x10 at 0 0 5 mist 100\nBox: cube 80x80x10 at 200 0 5 #ccc\nCam: camera 35 at 0 -40 2 aim Fog\nlight sun 3");
+    let code = "print(*('%s %.3f' % (n, min((D.objects[n].matrix_world @ v.co).z for v in D.objects[n].data.vertices)) for n in ('Fog', 'Box')))";
+    let s = said(&d, code);
+    assert!(s.contains("Fog -0.020 Box 0.000"), "{s}");
+    blendpeek(&["edit", "s.blend", "Box: #c33"], &d.0);
+    let s = said(&d, code);
+    assert!(s.contains("Fog -0.020 Box 0.000"), "{s}");
+}
+
+#[test]
+fn a_camera_aims_at_the_middle_and_sees_all_there_is() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("aims");
+    // The post stands at its foot, 0 0 0 of its outline; its middle is 1 above that.
+    let src = "Post: lathe 0,0 .1,0 .1,2 0,2\nFar: cube 100 at 0 1900 0\nCam: camera 50 at 0 -10 1 aim Post";
+    built(&d, src);
+    let code = "c = D.objects['Cam']\nw = c.matrix_world.to_quaternion() @ Vector((0, 0, -1))\nprint('up %.3f' % w.z, 'sees', c.data.clip_end > 1960)";
+    let s = said(&d, code);
+    assert!(s.contains("up 0.000 sees True") || s.contains("up -0.000 sees True"), "{s}");
+    // What is added later and lies too far away is only told.
+    let out = blendpeek(&["edit", "s.blend", "More: cube 100 at 0 9000 0"], &d.0);
+    let s = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(s.contains("More goes on for") && s.contains("Cam: camera clip"), "{s}");
+}
+
+#[test]
+fn heights_of_grooves_count_from_the_outline_or_from_the_floor() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("grooves");
+    let glass = "lathe 0,0 .04,0 .04,.09 0,.09";
+    let src = format!(
+        "A: {glass} | flute 24 .002 from .004 to .047\nB: {glass} at .2 0 .8 | flute 24 .002 from .004 to .047\n\
+         C: {glass} at .4 0 .8 | flute 24 .002 from .804 to .847"
+    );
+    built(&d, &src);
+    let code = "for n in 'ABC':\n    far = [(v.co.xy.length, v.co.z) for v in D.objects[n].data.vertices if v.co.xy.length > .03]\n    \
+                deep = [z for r, z in far if r < .0385]\n    \
+                print(n, '%.4f' % min(r for r, _ in far), '%.2f %.2f' % (min(deep), max(deep)))";
+    let s = said(&d, code);
+    assert!(s.contains("A 0.0380 0.01 0.04\nB 0.0380 0.01 0.04\nC 0.0380 0.01 0.04"), "{s}");
+}
+
+#[test]
+fn the_sky_glows_where_the_sun_went_down() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("evening");
+    let code = "n = D.worlds[0].node_tree.nodes\nprint('dusk %.2f' % n['Dusk'].inputs[1].default_value, 'toward %.0f %.0f' % tuple(n['Toward'].inputs[1].default_value)[:2])";
+    built(&d, "world sky -3 rot 90\nA: cube");
+    let s = said(&d, code);
+    assert!(s.contains("dusk 0.90 toward -0 1") || s.contains("dusk 0.90 toward 0 1"), "{s}");
+    blendpeek(&["edit", "s.blend", "world sky 40 rot 0"], &d.0);
+    let s = said(&d, code);
+    assert!(s.contains("dusk 0.00 toward 1 "), "{s}");
+}
+
+#[test]
+fn copies_stand_at_several_places_and_letters_on_a_circle() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("places");
+    // Without a Z a place is as high as the first one. In a step they are holes at several places.
+    let src = "P: cube .1 at 0 0 1; 1 0; 2 0 3 | bevel .01\nQ: cube 1x.2x.1 at 0 3 0 | cut cylinder r.04 h1 at -.3 3; .1 3; .4 3\n\
+               T: text \"ABCDE\" .1 at 5 0 0 | arc .5\nU: text \"ABCDE\" .1 at 7 0 0 | arc -.5";
+    built(&d, src);
+    let code = "print('at', [tuple(round(v, 2) for v in o.location) for o in D.objects if o.name.startswith('P')])\n\
+                for n in 'TU':\n    o = D.objects[n]\n    m = o.to_mesh() if o.type != 'MESH' else o.data\n    \
+                p = [o.matrix_world @ v.co - o.matrix_world.translation for v in m.vertices]\n    r = [q.xy.length for q in p]\n    \
+                print(n, '%.2f..%.2f' % (min(r), max(r)), 'even', abs(max(q.x for q in p) + min(q.x for q in p)) < .03, 'above', min(q.y for q in p) > 0)";
+    let s = said(&d, code);
+    assert!(s.contains("(0.0, 0.0, 1.0)") && s.contains("(1.0, 0.0, 1.0)") && s.contains("(2.0, 0.0, 3.0)"), "{s}");
+    let out = text(&blendpeek(&["build", src, "-o", "s.blend", "-f"], &d.0).stdout);
+    assert!(out.lines().any(|l| l.starts_with("Q:") && l.contains("3 holes through")), "{out}");
+    for (name, above) in [("T", "True"), ("U", "False")] {
+        let line = s.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("{s}"));
+        assert!(line.contains("even True") && line.ends_with(above), "{s}");
+    }
+}
+
+#[test]
+fn a_row_of_boards_is_cut_like_a_wall() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("boards");
+    let src = "Boards x20: cube .19x.02x3 step .2 0 0 at -1.9 0 1.5 | keep prism y -2,0 2,0 2,2 0,3 -2,2 h1 | cut cube .9x1x.9 at .1 0 1.2";
+    let out = text(&blendpeek(&["build", src, "-o", "s.blend"], &d.0).stdout);
+    assert!(out.contains("done to all 20 copies where they are"), "{out}");
+    let code = "h = {}\nfor o in D.objects:\n    z = [(o.matrix_world @ v.co).z for v in o.data.vertices]\n    h[round(o.location.x, 1)] = round(max(z), 1)\n\
+                print('heights', h[-1.9], h[-.1], h[.1], h[1.9], len(h))";
+    let s = said(&d, code);
+    // The roof goes over all of them, and the window is where it is.
+    assert!(s.contains("heights 2.1 3.0 3.0 2.1 20") || s.contains("heights 2.1 2.9 3.0 2.1 20"), "{s}");
+}
+
+#[test]
+fn the_sun_comes_in_by_the_window() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("sun");
+    let src = "scene cycles 8 samples white auto\nworld sky 20 onto Sofa haze 0\n\
+               Room: room 4x4x2.6 plaster #eee | cut cube 1x2x1.8 at -2 0 1.3\nFloor: planks 4x4 oak\n\
+               Sofa: cube 1.8x.9x.6 at .3 1.2 on Floor #aaa\nCam: camera 24 at 0 -1.8 1.2 aim 0 1 1.1";
+    let out = blendpeek(&["build", src, "-o", "s.blend", "--render", "v.png", "--render-size", "160x90"], &d.0);
+    let out = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.contains("it falls on Sofa from rot") && out.contains("\nsun on"), "{out}");
+    let s = said(
+        &d,
+        "import math\nn = D.worlds[0].node_tree.nodes['Sky']\nr = (90 - math.degrees(n.sun_rotation)) % 360\nprint('west', 120 < r < 240, D.scenes[0].view_settings.look)",
+    );
+    assert!(s.contains("west True AgX - High Contrast"), "{s}");
+    // Where no sun gets in at that height, it takes the nearest at which it does, and says so.
+    let low = src.replace("sky 20", "sky 80");
+    let out = blendpeek(&["build", &low, "-o", "s.blend", "-f"], &d.0);
+    let out = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.contains("at 80 no sun reaches Sofa; at "), "{out}");
+    let bad = blendpeek(&["build", &src.replace("onto Sofa", "onto Sfoa"), "-o", "s.blend", "-f"], &d.0);
+    assert!(text(&bad.stderr).contains("onto 'Sfoa': no such object; did you mean 'Sofa'?"), "{}", text(&bad.stderr));
+}
+
+#[test]
+fn contrast_fits_the_picture_and_one_thing_is_shown_from_near() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("contrast");
+    let look = |light: &str, words: &str| {
+        let src = format!("scene cycles 8 samples {words}\nWall: plane 9x9 #777\nBox: cube .3 at 0 0 .15 #c33\n{light}\nCam: camera 50 at 0 -1 5 aim 0 0 0");
+        let args =
+            ["build", &src, "-o", "s.blend", "-f", "--render", "v.png", "--render-size", "160x90", "--near", "Box"];
+        let out = blendpeek(&args, &d.0);
+        assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+        said(&d, "print('look <%s>' % C.scene.view_settings.look)")
+    };
+    assert!(look("light sun 3", "").contains("<AgX - High Contrast>"));
+    // A small lamp in the dark: more contrast would leave nothing to see.
+    let lamp = "light spot 9 cone 20 blend 0 at 0 0 3 aim Box";
+    assert!(look(lamp, "").contains("<AgX - Medium High Contrast>"), "{}", look(lamp, ""));
+    assert!(look("light sun 3", "look none").contains("<None>"));
+    let out = blendpeek(&["build", "Box: cube", "-o", "n.blend", "--render", "v.png", "--near", "Bax"], &d.0);
+    assert!(!out.status.success() && !d.0.join("n.blend").exists(), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("Bax"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn rings_are_closed_pillows_lie_on_the_seat_and_strays_are_told() {
+    if no_blender() {
+        return;
+    }
+    let d = Dir::new("strays");
+    let src = "Ring: lathe .04,0 .05,0 .05,.02 .04,.02 .04,0 | flute 24 .001\n\
+               Sofa: sofa 2.1x.95x.85 at 0 3 0\nA: pillow .5x.5x.16 at -.5 3 on Sofa\nB: pillow .5x.5x.16 at -.2 3 on Sofa\nC: pillow .5x.5x.16 at .1 3 on Sofa\n\
+               Egg: cube .1 at 1 0 0 | add sphere r.02 at 9 9 9";
+    let out = blendpeek(&["build", src, "-o", "s.blend"], &d.0);
+    let out = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.lines().any(|l| l.starts_with("Ring:") && l.contains("closed, 1 piece")), "{out}");
+    assert!(out.contains("is far from the rest"), "{out}");
+    let s = said(
+        &d,
+        "low = [min((D.objects[n].matrix_world @ v.co).z for v in D.objects[n].data.vertices) for n in 'ABC']\nprint('seat', max(low) - min(low) < .03)",
+    );
+    assert!(s.contains("seat True"), "{s}");
+    // Which step took everything away.
+    let out = blendpeek(&["build", "Cup: cube .1 | cut sphere r1", "-o", "c.blend"], &d.0);
+    assert!(text(&out.stderr).contains("nothing is left after the cut at"), "{}", text(&out.stderr));
 }

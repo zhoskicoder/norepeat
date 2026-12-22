@@ -5,6 +5,12 @@ pub fn num(x: f64) -> String {
     num_prec(x, 3)
 }
 
+/// The same, but what would be nearly nothing keeps two digits: `0.0014`.
+pub fn num_fine(x: f64) -> String {
+    let small = x.abs() < 0.01 && x.abs() >= 1e-6;
+    num_prec(x, if small { (1.0 - x.abs().log10().floor()) as usize } else { 3 })
+}
+
 pub fn num_prec(x: f64, prec: usize) -> String {
     if !x.is_finite() {
         return format!("{x}");
@@ -141,6 +147,12 @@ pub fn name_range(names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn small_numbers_keep_two_digits() {
+        let all: Vec<_> = [0.0014, 0.0004012, -0.00056, 0.25, 1.5, 0.01, 0.0, 1e-9].map(super::num_fine).to_vec();
+        assert_eq!(all, ["0.0014", "0.0004", "-0.00056", "0.25", "1.5", "0.01", "0", "0"]);
+    }
+
     use super::*;
 
     #[test]

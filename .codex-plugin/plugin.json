@@ -1,6 +1,6 @@
 {
   "name": "norepeat",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Saves tokens by itself: output the model already has in the chat becomes a one-line pointer, and large command output is made smaller. Includes a report of where your tokens went, and blendpeek, which builds Blender scenes from short text.",
   "author": { "name": "zhoskicoder" },
   "homepage": "https://github.com/zhoskicoder/norepeat",

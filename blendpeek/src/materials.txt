@@ -1,23 +1,25 @@
-wood: #8a5a2b .45 oak #b08a5a walnut #5c3d28 pine #d9b27a birch*.75 #dcc49c maple*.7 #d2ab78 cherry*.8 #8f4e2e mahogany*.9 #5e2a1c teak #9a6a3a ash #cbb592 beech*.7 #cfa377 ebony #2a201b boxwood*.4 #d4ae6c rosewood*1.5 #5c3122
+wood: #8a5a2b .45 oak #b08a5a walnut #59412f pine #d9b27a birch*.75 #dcc49c maple*.8 #d2a970 cherry*.8 #8f4e2e mahogany*.9 #5e2a1c teak #9a6a3a ash #cbb592 beech*.8 #cfa06f ebony #2a201b boxwood*.75 #c9a068 rosewood*1.1 #5a3222
   Flip: Math(FRACT) | Value[0]<-Own.Value
   Side: MapRange | Value<-Flip.Value, To Min=-.1, To Max=.1
   Deep: MapRange | Value<-Each.Value, To Min=.02, To Max=.11
   Spot: CombineXYZ | X<-Own.Value, Y<-Side.Result, Z<-Deep.Result
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Spot.Vector
   Long: Mapping | Vector<-At.Vector, Scale=(.16, 1, 1)
-  Wild: TexNoise | Vector<-Long.Vector, Scale=7, Detail=3, Roughness=.5
-  Bent: VectorMath(MULTIPLY_ADD) | Vector[0]<-Wild.Color, Vector[1]=(0, .1, .1), Vector[2]<-At.Vector
-  Rings: TexWave(RINGS, rings_direction=X, wave_profile=SAW) | Vector<-Bent.Vector, Scale=37, Distortion=2, Detail=3, Detail Scale=.8, Detail Roughness=.6
+  Wild: TexNoise | Vector<-Long.Vector, Scale=7, Detail=1.5, Roughness=.4
+  Sawn: Mapping | Vector<-At.Vector, Rotation=(0, 3.2deg, 1.4deg)
+  Bent: VectorMath(MULTIPLY_ADD) | Vector[0]<-Wild.Color, Vector[1]=(0, .08, .08), Vector[2]<-Sawn.Vector
+  Drawn Out: Mapping | Vector<-Bent.Vector, Scale=(.11, 1, 1)
+  Rings: TexWave(RINGS, rings_direction=X, wave_profile=SAW) | Vector<-Drawn Out.Vector, Scale=46, Distortion=2.6, Detail=3, Detail Scale=.7, Detail Roughness=.55
   Years: ValToRGB(stops 0:#bdbdbd .12:#ffffff .5:#f0f0f0 .8:#cccccc .95:#a2a2a2 1:#bdbdbd) | Fac<-Rings.Factor
-  Seasons: TexNoise | Vector<-Bent.Vector, Scale=16, Detail=2, Roughness=.7
+  Seasons: TexNoise | Vector<-Drawn Out.Vector, Scale=16, Detail=2, Roughness=.7
   Strong: MapRange | Value<-Seasons.Factor, From Min=.35, From Max=.65, To Min=.12, To Max=1
   Year: Mix(RGBA) | Factor<-Strong.Result, A=#f2f2f2, B<-Years.Color
-  Thin: Mapping | Vector<-At.Vector, Scale=(5, 460, 460)
-  Fibers: TexNoise | Vector<-Thin.Vector, Scale=1, Detail=5, Roughness=.7
-  Fine: MapRange | Value<-Fibers.Factor, From Min=.3, From Max=.68, To Min=.68, To Max=1.24
-  Dots: Mapping | Vector<-At.Vector, Scale=(60, 1300, 1300)
+  Thin: Mapping | Vector<-At.Vector, Scale=(7, 640, 640)
+  Fibers: TexNoise | Vector<-Thin.Vector, Scale=1, Detail=4, Roughness=.65
+  Fine: MapRange | Value<-Fibers.Factor, From Min=.3, From Max=.68, To Min=.8, To Max=1.16
+  Dots: Mapping | Vector<-At.Vector, Scale=(70, 1700, 1700)
   Holes: TexNoise | Vector<-Dots.Vector, Scale=1, Detail=1, Roughness=.4
-  Pores: MapRange | Value<-Holes.Factor, From Min=.57, From Max=.68, To Min=1, To Max=.5
+  Pores: MapRange | Value<-Holes.Factor, From Min=.57, From Max=.68, To Min=1, To Max=.6
   Broad: TexNoise | Vector<-Long.Vector, Scale=11, Detail=4
   Cloud: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=.78, To Max=1.22
   Close: Math(MULTIPLY) | Value[0]<-Fine.Result, Value[1]<-Pores.Result
@@ -25,12 +27,12 @@ wood: #8a5a2b .45 oak #b08a5a walnut #5c3d28 pine #d9b27a birch*.75 #dcc49c mapl
   Mine: Mix(FLOAT) | Factor=^1, A=.5, B<-Each.Value
   Turned: Mix(FLOAT) | Factor=^1, A=.5, B<-Flip.Value
   Light: MapRange | Value<-Mine.Result, To Min=.8, To Max=1.22
-  Hue: MapRange | Value<-Turned.Result, To Min=.492, To Max=.508
-  Full: MapRange | Value<-Mine.Result, To Min=1.12, To Max=.86
+  Hue: MapRange | Value<-Turned.Result, To Min=.496, To Max=.503
+  Full: MapRange | Value<-Mine.Result, To Min=.99, To Max=.77
   Paint: HueSaturation | Color=COLOR, Value<-Light.Result, Hue<-Hue.Result, Saturation<-Full.Result
   Figure: Math(MULTIPLY) | Value[0]<-Year.Result, Value[1]<-Grain.Value
   Dim: RGBToBW | Color=COLOR
-  Force: MapRange | Value<-Dim.Val, From Min=.015, From Max=.12, To Min=^2.1, To Max=^1.15
+  Force: MapRange | Value<-Dim.Val, From Min=.015, From Max=.12, To Min=^1.8, To Max=^.9
   Drawn: Math(POWER) | Value[0]<-Figure.Value, Value[1]<-Force.Result
   Dull: Math(MINIMUM) | Value[0]<-Dim.Val, Value[1]=.6
   Browner: Math(LOGARITHM) | Value[0]<-Drawn.Value, Value[1]<-Dull.Value
@@ -40,8 +42,9 @@ wood: #8a5a2b .45 oak #b08a5a walnut #5c3d28 pine #d9b27a birch*.75 #dcc49c mapl
   Worn: Math(MULTIPLY_ADD) | Value[0]<-Fibers.Factor, Value[1]=.35, Value[2]<-Use.Factor
   Shine: MapRange | Value<-Worn.Value, From Min=.5, From Max=.86, To Min=~.17, To Max=~-.15
   Open: MapRange | Value<-Drawn.Value, From Min=.2, From Max=1.1, To Min=0, To Max=.33
-  Low: Bump | Height<-Drawn.Value, Strength=.2, Distance=@.0006
-  Skin: BsdfPrincipled | Base Color<-Tone.Color, Roughness<-Shine.Result, Specular IOR Level<-Open.Result, Normal<-Low.Normal
+  Low: Bump | Height<-Drawn.Value, Strength=.12, Distance=@.0006
+  Buffed: MapRange | Value<-Use.Factor, From Min=.35, From Max=.65, To Min=~-.24, To Max=~-.1
+  Skin: BsdfPrincipled | Base Color<-Tone.Color, Roughness<-Shine.Result, Specular IOR Level<-Open.Result, Normal<-Low.Normal, Coat Weight=0, Coat Roughness<-Buffed.Result
 fabric cloth wool: #b8b4ac .95 felt #8d8f93 velvet #5a2033
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
   Over: Mapping | Vector<-At.Vector, Scale=(240, 12, 240)
@@ -53,10 +56,15 @@ fabric cloth wool: #b8b4ac .95 felt #8d8f93 velvet #5a2033
   Two: Math(ADD) | Value[0]<-Warp.Factor, Value[1]<-Weft.Factor
   Weave: Math(ADD) | Value[0]<-Two.Value, Value[1]<-Rise.Factor
   Light: MapRange | Value<-Weave.Value, From Min=1.2, From Max=1.8, To Min=.55, To Max=1.4
-  Paint: HueSaturation | Color=COLOR, Value<-Light.Result
+  Away: CameraData
+  Fade: MapRange | Value<-Away.View Distance, From Min=.6, From Max=3, To Min=1, To Max=.3
+  Plain: Math(SUBTRACT) | Value[0]=1, Value[1]<-Fade.Result
+  Seen: Math(MULTIPLY_ADD) | Value[0]<-Light.Result, Value[1]<-Fade.Result, Value[2]<-Plain.Value
+  Deep: Math(MULTIPLY) | Value[0]<-Fade.Result, Value[1]=.5
+  Paint: HueSaturation | Color=COLOR, Value<-Seen.Value
   Folds: TexNoise | Vector<-At.Vector, Scale=7, Detail=2
   Soft: Bump | Height<-Folds.Factor, Strength=.35, Distance=@.02
-  Threads: Bump | Height<-Weave.Value, Strength=.5, Distance=@.0012, Normal<-Soft.Normal
+  Threads: Bump | Height<-Weave.Value, Strength<-Deep.Value, Distance=@.0012, Normal<-Soft.Normal
   Fuzz: HueSaturation | Color<-Paint.Color, Value=3
   Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness=~0, Sheen Weight=.3, Sheen Tint<-Fuzz.Color, Normal<-Threads.Normal
 linen: #e6dcc8 .9 canvas #cfc3a8 cotton #efebe2 denim #3d5473
@@ -76,7 +84,12 @@ linen: #e6dcc8 .9 canvas #cfc3a8 cotton #efebe2 denim #3d5473
   Uneven: Math(ADD) | Value[0]<-Thick.Factor, Value[1]<-Thicker.Factor
   Weave: Math(MULTIPLY_ADD) | Value[0]<-Uneven.Value, Value[1]=1.1, Value[2]<-Three.Value
   Light: MapRange | Value<-Weave.Value, From Min=2.18, From Max=3.02, To Min=.6, To Max=1.4
-  Paint: HueSaturation | Color=COLOR, Value<-Light.Result
+  Away: CameraData
+  Fade: MapRange | Value<-Away.View Distance, From Min=.6, From Max=3, To Min=1, To Max=.3
+  Plain: Math(SUBTRACT) | Value[0]=1, Value[1]<-Fade.Result
+  Seen: Math(MULTIPLY_ADD) | Value[0]<-Light.Result, Value[1]<-Fade.Result, Value[2]<-Plain.Value
+  Deep: Math(MULTIPLY) | Value[0]<-Fade.Result, Value[1]=.5
+  Paint: HueSaturation | Color=COLOR, Value<-Seen.Value
   Folds: TexNoise | Vector<-At.Vector, Scale=7, Detail=2
   Soft: Bump | Height<-Folds.Factor, Strength=.35, Distance=@.02
   Edge: Attribute(attribute_name=".hem")
@@ -84,32 +97,46 @@ linen: #e6dcc8 .9 canvas #cfc3a8 cotton #efebe2 denim #3d5473
   Near: Math(ABSOLUTE) | Value[0]<-Seam.Value
   Stitch: MapRange(SMOOTHSTEP) | Value<-Near.Value, From Min=0, From Max=.0009, To Min=0, To Max=1
   Sewn: Bump | Height<-Stitch.Result, Strength=.6, Distance=.0006, Normal<-Soft.Normal
-  Threads: Bump | Height<-Weave.Value, Strength=.5, Distance=@.0008, Normal<-Sewn.Normal
+  Threads: Bump | Height<-Weave.Value, Strength<-Deep.Value, Distance=@.0008, Normal<-Sewn.Normal
   Fuzz: HueSaturation | Color<-Paint.Color, Value=3
-  Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness=~0, Sheen Weight=.3, Sheen Tint<-Fuzz.Color, Normal<-Threads.Normal
-  Through: BsdfTranslucent | Color<-Paint.Color, Normal<-Threads.Normal
   Thin: Attribute(attribute_name=".thin")
-  Share: Math(MULTIPLY) | Value[0]<-Thin.Factor, Value[1]=.45
+  Share: Math(MULTIPLY) | Value[0]<-Thin.Factor, Value[1]=.42
+  Rest: Math(SUBTRACT) | Value[0]=1, Value[1]<-Share.Value
+  Fuller: VectorMath(DIVIDE) | Vector[0]<-Paint.Color, Vector[1]<-Rest.Value
+  Front: VectorMath(MINIMUM) | Vector[0]<-Fuller.Vector, Vector[1]=(1, 1, 1)
+  Skin: BsdfPrincipled | Base Color<-Front.Vector, Roughness=~0, Sheen Weight=.3, Sheen Tint<-Fuzz.Color, Normal<-Threads.Normal
+  Through: BsdfTranslucent | Color<-Paint.Color, Normal<-Threads.Normal
   Whole: MixShader | Fac<-Share.Value, Shader[1]<-Skin.BSDF, Shader[2]<-Through.BSDF
 leather: #6b3f22 .43
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
-  Wild: TexNoise | Vector<-At.Vector, Scale=90, Detail=3
-  Bent: VectorMath(MULTIPLY_ADD) | Vector[0]<-Wild.Color, Vector[1]=(.004, .004, .004), Vector[2]<-At.Vector
-  Cells: TexVoronoi(SMOOTH_F1) | Vector<-Bent.Vector, Scale=330, Smoothness=.6
-  Broad: TexNoise | Vector<-At.Vector, Scale=9, Detail=4
-  Light: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=.74, To Max=1.26
-  Paint: HueSaturation | Color=COLOR, Value<-Light.Result
-  Shine: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=~.07, To Max=~-.07
-  Grain: Bump(invert=true) | Height<-Cells.Distance, Strength=.35, Distance=@.0012
-  Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness<-Shine.Result, Normal<-Grain.Normal, Coat Weight=.1, Sheen Weight=.02
+  Wild: TexNoise | Vector<-At.Vector, Scale=260, Detail=2
+  Bent: VectorMath(MULTIPLY_ADD) | Vector[0]<-Wild.Color, Vector[1]=(.0016, .0016, .0016), Vector[2]<-At.Vector
+  Cells: TexVoronoi(DISTANCE_TO_EDGE) | Vector<-Bent.Vector, Scale=430
+  Pebbles: MapRange(SMOOTHSTEP) | Value<-Cells.Distance, From Min=0, From Max=.32
+  Coarse: TexVoronoi(DISTANCE_TO_EDGE) | Vector<-Bent.Vector, Scale=150
+  Creases: MapRange(SMOOTHSTEP) | Value<-Coarse.Distance, From Min=0, From Max=.16
+  Skinny: TexNoise | Vector<-At.Vector, Scale=1900, Detail=2
+  Broad: TexNoise | Vector<-At.Vector, Scale=9, Detail=5, Roughness=.6
+  Both2: Math(MULTIPLY_ADD) | Value[0]<-Creases.Result, Value[1]=.4, Value[2]<-Pebbles.Result
+  High: Math(MULTIPLY_ADD) | Value[0]<-Skinny.Factor, Value[1]=.25, Value[2]<-Both2.Value
+  Light: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=.72, To Max=1.26
+  Shade: MapRange | Value<-High.Value, From Min=.1, From Max=1, To Min=.62, To Max=1.04
+  Tint: Math(MULTIPLY) | Value[0]<-Light.Result, Value[1]<-Shade.Result
+  Paint: HueSaturation | Color=COLOR, Value<-Tint.Value
+  Sheeny: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=~.09, To Max=~-.07
+  Shine: Math(MULTIPLY_ADD, use_clamp) | Value[0]<-High.Value, Value[1]=-.12, Value[2]<-Sheeny.Result
+  Grain: Bump | Height<-High.Value, Strength=.5, Distance=@.0006
+  Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness<-Shine.Value, Normal<-Grain.Normal, Coat Weight=.06, Sheen Weight=.02
 plaster: #e6e1d8 .9
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
   Fine: TexNoise | Vector<-At.Vector, Scale=170, Detail=6, Roughness=.6
   Broad: TexNoise | Vector<-At.Vector, Scale=3, Detail=5
   Light: MapRange | Value<-Broad.Factor, From Min=.3, From Max=.7, To Min=.965, To Max=1.035
   Paint: HueSaturation | Color=COLOR, Value<-Light.Result
-  Wavy: Bump | Height<-Broad.Factor, Strength=.06, Distance=@.01
-  Grit: Bump | Height<-Fine.Factor, Strength=.16, Distance=@.0016, Normal<-Wavy.Normal
+  Trowel: TexNoise | Vector<-At.Vector, Scale=26, Detail=4, Roughness=.55
+  Wavy: Bump | Height<-Broad.Factor, Strength=.1, Distance=@.012
+  Smoothed: Bump | Height<-Trowel.Factor, Strength=.16, Distance=@.004, Normal<-Wavy.Normal
+  Grit: Bump | Height<-Fine.Factor, Strength=.26, Distance=@.0016, Normal<-Smoothed.Normal
   Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness=~0, Normal<-Grit.Normal
 concrete: #9b9a96 .85 cement #a5a39e
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
@@ -238,9 +265,9 @@ clay: #b5653f .85 terracotta #b5653f
 paper: #efe9dc .8 cardboard #b98f62
   Spot: Attribute(attribute_name=".leaf")
   Of: SeparateXYZ | Vector<-Spot.Vector
-  Sheet: Math(MULTIPLY) | Value[0]<-Of.X, Value[1]=2600
-  Sheets: TexNoise(1D) | W<-Sheet.Value, Scale=1, Detail=3
-  Gaps: MapRange | Value<-Sheets.Factor, From Min=.35, From Max=.6, To Min=.62, To Max=1.04
+  Sheet: Math(MULTIPLY) | Value[0]<-Of.X, Value[1]=900
+  Sheets: TexNoise(1D) | W<-Sheet.Value, Scale=1, Detail=4, Roughness=.75
+  Gaps: MapRange | Value<-Sheets.Factor, From Min=.35, From Max=.6, To Min=.55, To Max=1.04
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
   Fine: TexNoise | Vector<-At.Vector, Scale=700, Detail=3
   Plain: MapRange | Value<-Fine.Factor, From Min=.3, From Max=.7, To Min=.98, To Max=1.02
@@ -399,6 +426,25 @@ water: #0d3238 .03
   Swell: Bump | Height<-Large.Factor, Strength=.35, Distance=@.22
   Waves: Bump | Height<-Small.Factor, Strength=.3, Distance=@.03, Normal<-Swell.Normal
   Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness=~0, IOR=1.33, Normal<-Waves.Normal
+lake pond: #0b1516 .015
+  At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
+  Long: Mapping | Vector<-At.Vector, Scale=(.35, 1, 1)
+  Swell: TexNoise | Vector<-Long.Vector, Scale=1.1, Detail=2, Roughness=.45
+  Fine: TexNoise | Vector<-Long.Vector, Scale=5, Detail=3
+  Waves: Math(MULTIPLY_ADD) | Value[0]<-Fine.Factor, Value[1]=.22, Value[2]<-Swell.Factor
+  Wide: Mapping | Vector<-At.Vector, Scale=(.03, .11, 1)
+  Wind: TexNoise | Vector<-Wide.Vector, Scale=1, Detail=4
+  Gust: MapRange | Value<-Wind.Factor, From Min=.4, From Max=.64, To Min=.3, To Max=1.3
+  High: Math(MULTIPLY) | Value[0]<-Waves.Value, Value[1]<-Gust.Result
+  Paint: HueSaturation | Color=COLOR
+  Low: Bump | Height<-High.Value, Distance=@.02
+  Skin: BsdfPrincipled | Base Color<-Paint.Color, Roughness=~0, IOR=1.33, Normal<-Low.Normal
+mist fog: #ffffff 1
+  Within: TexCoord
+  Above: SeparateXYZ | Vector<-Within.Generated
+  Sparse: MapRange(SMOOTHSTEP) | Value<-Above.Z, From Min=.1, From Max=1, To Min=%4, To Max=0
+  Paint: HueSaturation | Color=COLOR
+  Air: VolumeScatter | Color<-Paint.Color, Density<-Sparse.Result, Anisotropy=.35
 grass lawn: #56702f .75
   At: VectorMath(ADD) | Vector[0]<-Size.Vector, Vector[1]<-Own.Value
   Broad: TexNoise | Vector<-At.Vector, Scale=.45, Detail=6, Roughness=.6
@@ -412,10 +458,23 @@ grass lawn: #56702f .75
   Lit: Math(MULTIPLY) | Value[0]<-Light.Result, Value[1]<-Root.Result
   Dry: MapRange | Value<-Hair.Random, From Min=.93, From Max=.97, To Min=1, To Max=.45
   Green: HueSaturation | Color=COLOR, Value<-Lit.Value, Hue<-Hue.Result, Saturation<-Dry.Result
-  Straw: MapRange | Value<-Hair.Random, From Min=.93, From Max=.97, To Min=0, To Max=.5
-  Paint: Mix(RGBA MIX) | Factor<-Straw.Result, A<-Green.Color, B=#a8935c
+  Tall: MapRange(SMOOTHSTEP) | Value<-Hair.Length, From Min=.09, From Max=.24, To Min=0, To Max=1
+  Meadow: TexNoise | Vector<-At.Vector, Scale=.21, Detail=5, Roughness=.65
+  Parched: MapRange(SMOOTHSTEP) | Value<-Meadow.Factor, From Min=.44, From Max=.66, To Min=.06, To Max=.85
+  Dried: Math(MULTIPLY) | Value[0]<-Parched.Result, Value[1]<-Tall.Result
+  Ripe: MapRange | Value<-Hair.Intercept, To Min=.35, To Max=1
+  Drier: Math(MULTIPLY) | Value[0]<-Dried.Value, Value[1]<-Ripe.Result
+  Few: MapRange | Value<-Hair.Random, From Min=.93, From Max=.97, To Min=0, To Max=.5
+  Straw: Math(MAXIMUM) | Value[0]<-Few.Result, Value[1]<-Drier.Value
+  Blade: Mix(RGBA MIX) | Factor<-Straw.Value, A<-Green.Color, B=#a08a55
+  Below: Attribute(attribute_name=".under")
+  Bare: MapRange | Value<-Hair.Is Strand, To Min=.8, To Max=0
+  Dark: Math(MULTIPLY) | Value[0]<-Below.Factor, Value[1]<-Bare.Result
+  Soil: Mix(RGBA MIX) | Factor<-Fine.Factor, A=#1a1710, B=#3a3420
+  Paint: Mix(RGBA MIX) | Factor<-Dark.Value, A<-Blade.Result, B<-Soil.Result
+  Matt: MapRange | Value<-Dark.Value, To Min=.25, To Max=0
   Deep: Bump | Height<-Fine.Factor, Strength=.8, Distance=@.03
-  Skin: BsdfPrincipled | Base Color<-Paint.Result, Roughness=~0, Specular IOR Level=.25, Normal<-Deep.Normal
+  Skin: BsdfPrincipled | Base Color<-Paint.Result, Roughness=~0, Specular IOR Level<-Matt.Result, Normal<-Deep.Normal
   Through: BsdfTranslucent | Color<-Paint.Result
   Share: Math(MULTIPLY) | Value[0]<-Hair.Is Strand, Value[1]=.35
   Whole: MixShader | Factor<-Share.Value, Shader[1]<-Skin.BSDF, Shader[2]<-Through.BSDF

@@ -78,7 +78,8 @@ struct MakeArgs {
     /// Camera to render from (default: the scene's).
     #[arg(long, value_name = "NAME", requires = "render")]
     render_camera: Option<String>,
-    #[arg(skip)]
+    /// Render only this object and what belongs to it, as the camera sees it.
+    #[arg(long, value_name = "NAME", requires = "render")]
     near: Option<String>,
     /// Replace files that already exist.
     #[arg(long, short)]
@@ -1021,6 +1022,14 @@ impl MakeArgs {
     }
 }
 
+/// The object to look at from near, if the plan makes it.
+fn made_here<'a>(plan: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    let objects = plan["objects"].as_array().into_iter().flatten();
+    let mut names =
+        objects.flat_map(|o| o["copies"].as_array().into_iter().flatten()).filter_map(|c| c["name"].as_str());
+    names.find(|n| *n == name)
+}
+
 /// Names of the cameras that a plan makes.
 fn new_cameras(plan: &serde_json::Value) -> Vec<&str> {
     let objects = plan["objects"].as_array().into_iter().flatten().filter(|o| o["kind"] == "camera");
@@ -1043,19 +1052,16 @@ fn print_built(built: &build::Built, file: Option<&Path>, render: Option<&Path>)
     // As fine as the text writes its own: -.25 stays that.
     let fine = if ((by * 10.0).round() / 10.0 - by).abs() > 1e-6 { 100.0 } else { 10.0 };
     let num = |v: f64| blendpeek::fmt::num((v * fine).round() / fine);
-    let white = built.white.map(|w| format!(" and white {w}")).unwrap_or_default();
     let found = match built.exposure {
-        Some(e) if by == 0.0 => {
-            let fit = if white.is_empty() { "fits" } else { "fit" };
-            Some(format!("exposure {}{white} {fit} its light; scene exposure auto -.5 is darker, .5 brighter", num(e)))
-        }
-        Some(e) => Some(format!("exposure {}: {} fits its light, {} is yours{white}", num(e), num(e - by), num(by))),
+        Some(e) if by == 0.0 => Some(format!("exposure {} fits its light", num(e))),
+        Some(e) => Some(format!("exposure {}: {} that fits its light, and your {}", num(e), num(e - by), num(by))),
         None => built.white.map(|w| format!("white {w} fits its light")),
     };
     if let Some(p) = render {
         let found = found.map(|f| format!("; {f}")).unwrap_or_default();
         let beyond = if built.beyond.is_empty() { String::new() } else { format!("\n{}", built.beyond) };
-        emit(&format!("rendered {}{found}{beyond}", p.display()))?;
+        let tone = if built.tone.is_empty() { String::new() } else { format!("\n{}", built.tone) };
+        emit(&format!("rendered {}{found}{tone}{beyond}", p.display()))?;
     } else if let Some(f) = found {
         emit(&f)?;
     }
@@ -1127,6 +1133,11 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
         Err(problems) => return Ok(Err(problems)),
     };
     m.check_camera(&new_cameras(&plan), &text.source)?;
+    let near = m
+        .near
+        .as_deref()
+        .map(|n| made_here(&plan, n).ok_or(format!("no object '{n}' in {}", text.source)))
+        .transpose()?;
     let (outputs, render) = m.targets(a.script.as_deref())?;
     let base = base_of(a.file.as_deref().unwrap_or(Path::new("-")))?;
     if let Some(p) = &a.script {
@@ -1147,7 +1158,7 @@ fn build_text(a: &BuildArgs, text: &Text) -> Tried {
         render_size,
         render_frame: m.render_frame,
         render_camera: m.render_camera.as_deref(),
-        render_near: None,
+        render_near: near,
         compress: a.compress,
     };
     let built = match build::run(&blender, &job)? {
@@ -1216,8 +1227,11 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>, code: bool) -> Tried
     let mut cameras = new_cameras(&plan);
     cameras.extend(before.objects.iter().filter(|o| o.kind == "camera").map(|o| o.name.as_str()));
     m.check_camera(&cameras, &a.file.display().to_string())?;
-    let near = m.near.as_ref().map(|n| blendpeek::scene::find_objects(&before, n)).transpose()?;
-    let near = near.and_then(|n| n.into_iter().next());
+    let near = match m.near.as_deref() {
+        Some(n) if made_here(&plan, n).is_some() => Some(n.to_string()),
+        Some(n) => blendpeek::scene::find_objects(&before, n)?.into_iter().next(),
+        None => None,
+    };
     let (mut outputs, render) = m.targets(None)?;
     let mut shown: Vec<&Path> = m.output.iter().map(PathBuf::as_path).collect();
     let file = build::absolute(&a.file)?;
@@ -1289,7 +1303,8 @@ fn edit_text(a: &EditArgs, text: &Text, arg: Option<&Path>, code: bool) -> Tried
         }
     }
     if let Some(p) = &m.render {
-        emit(&format!("rendered {}", p.display()))?;
+        let said = [&built.tone, &built.beyond].into_iter().filter(|s| !s.is_empty()).map(|s| format!("\n{s}"));
+        emit(&format!("rendered {}{}", p.display(), said.collect::<String>()))?;
     }
     Ok(Ok(()))
 }

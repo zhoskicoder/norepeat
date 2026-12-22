@@ -1,6 +1,6 @@
 {
   "name": "norepeat",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Saves tokens by itself: chats start without the tools, skills and connectors you never use, Claude gets short rules against waste, repeated output becomes a pointer, and large command output is made smaller. Includes a cost report, and blendpeek, which builds Blender scenes from short text.",
   "author": { "name": "zhoskicoder" },
   "homepage": "https://github.com/zhoskicoder/norepeat",

@@ -6,7 +6,7 @@ This is the Blender part of [norepeat](../README.md), a plugin that saves tokens
 
 `blendpeek` is a small command-line tool that prints a compact, plain-text summary of a `.blend` file: scenes, the collection tree, objects with their modifiers and materials, node graphs, images, linked libraries, animation and missing files. The output is sized for an AI coding agent's context window. People can use it too, in code review or in `git diff`. Reading needs no Blender.
 
-It also works the other way: [`blendpeek build`](#build) turns a few lines of text into a `.blend` or `.glb`, and [`blendpeek edit`](#edit) changes a file that is there. Both use an installed Blender. Claude built three photo-realistic scenes this way with [64% fewer tokens and for 45% less](#how-much-it-saves) than with Python scripts.
+It also works the other way: [`blendpeek build`](#build) turns a few lines of text into a `.blend` or `.glb`, and [`blendpeek edit`](#edit) changes a file that is there. Both use an installed Blender. Claude built six photo-realistic scenes this way with [44% fewer tokens written and for 37% less](#how-much-it-saves) than with Python scripts.
 
 ```text
 $ blendpeek scene.blend
@@ -92,7 +92,7 @@ cargo install --locked --git https://github.com/zhoskicoder/norepeat blendpeek
 | `build TEXT -o FILE` | Makes a `.blend`, `.glb` or `.gltf` from a few lines of text. Needs Blender |
 | `edit FILE TEXT` | Changes a `.blend` in place, or into another file with `-o`. Needs Blender |
 | `run FILE CODE` | Runs Python on a `.blend` and saves it, for what the text has no words for. Needs Blender |
-| `render FILE PICTURE [SIZE]` | Renders a `.blend` as it is, or with `--near Lamp` one part of it from near. Needs Blender |
+| `render FILE PICTURE [SIZE]` | Renders a `.blend` as it is, or with `--near Lamp` one part of it from near. `--near` also works with `--render` after `build`, `edit` and `run`. Needs Blender |
 | `syntax` | How to write that text, on one page; `syntax photo` is about pictures that should look like photos, `syntax more` has the rest |
 | `dna FILE [STRUCT]` | The struct catalog stored in the file, for use with `show` |
 
@@ -231,12 +231,14 @@ That is 102 objects in 19 lines:
 - `±` makes one copy per side, so one `Leg` line gives four legs.
 - `x6` with `ring`, `step` or `scatter` makes six copies in a circle, a row or at random without overlaps. `.04..0.12` is a random value per copy. The same text always gives the same scene. `#c33/#3a6/Oak` gives copies these colors in turn, in a grid like a chessboard, and `oak/walnut` does the same for the boards of a floor.
 - Indented objects are children, and every copy of the parent gets its own.
-- `on Table` rests an object on what is below it, terrain included. `aim` points a camera or light, and a camera without a place is put where it sees what it aims at.
-- A color after a shape is its material, said as people say it: `#c44`, `black leather`, `brushed brass`. One word gives it a real texture, in any color: `oak`, `wood #b98a56`, `fabric`, `leather`, `marble`, `brick`, `shingles`, `grass` and many more. Materials with more to them have one line, or a node tree in exactly the text that `blendpeek nodes` prints. A line under a ready-made one changes one of its nodes. `worn` gives it the uneven gloss of something used. Any material can have a pattern: `wool #eee diamonds #222 .3` is a rug with dark diamonds of 30 cm, and there are `stripes`, `checks`, `gingham`, `plaid`, `dots` and `zigzag`.
-- Some things are ready-made, and uneven like real ones: `planks`, `pillow`, `book`, `napkin`, `towel`, `spoon`, `plant`, `tree`, `bush`, `branch`, `rock`, and `room` for walls and a ceiling to cut windows into. House plants have names: `plant fig h1.6`, also `monstera`, `palm`, `snake` and `olive`.
+- `on Table` rests an object on what is below it, terrain included, and works for children too. `aim` points a camera or light, and a camera without a place is put where it sees what it aims at.
+- A color after a shape is its material, said as people say it: `#c44`, `black leather`, `brushed brass`. One word gives it a real texture, in any color: `oak`, `wood #b98a56`, `fabric`, `leather`, `marble`, `brick`, `shingles`, `grass` and many more. Materials with more to them have one line, or a node tree in exactly the text that `blendpeek nodes` prints. A line under a ready-made one changes one of its nodes. `worn` gives it what use leaves on a thing: fine scratches, rubbed edges, dirt in the corners and some dust. Any material can have a pattern: `wool #eee diamonds #222 .3` is a rug with dark diamonds of 30 cm, and there are `stripes`, `checks`, `gingham`, `plaid`, `dots` and `zigzag`.
+- Some things are ready-made, and uneven like real ones: `planks`, `sofa`, `pillow`, `book`, `books` for a whole row, `napkin`, `towel`, `spoon`, `plant`, `tree`, `bush`, `branch`, `rock`, and `room` for walls and a ceiling to cut windows into. House plants have names: `plant fig h1.6`, also `monstera`, `palm`, `snake` and `olive`. So have trees: `tree spruce h9`, and `pine`, `birch` and `olive`; many copies of one have three different shapes.
+- Landscapes: `hills 90x70x1.2` is land that goes down into the water at an uneven shore, or a mountain, `lake` is calm water that mirrors it, and `mist 250` is air that one sees 250 m far in. `grass | pile .3` makes a meadow of it, and `pile 12` a wood.
+- `cube .4 at 1 2; 3 4; 5 6` is one at each of these places, and `x6 ring 2`, `x5 step 1 0 0` and `x40 scatter 30x30` are other ways to make copies.
 - `fill .08 whisky` under a glass is what is in it, and takes the shape of the inside. Drinks have the color that they really have, the darker the deeper they are: `wine`, `beer`, `tea`, `coffee`, `cola`, `milk`, `juice`, `honey`, `olive oil`. Soil fills a pot the same way, and `ice .04` is a cube that has begun to melt.
-- `world image sunset .6` lights the scene with one of the light images that come with Blender. The image is kept in the file. `world sky 30` is a fine day with the sun that high, and `haze 2` makes its shadows softer.
-- Pictures follow a camera: the exposure fits the light of the scene and how light the things in it are, `scene white auto` takes half of the tint out of its light, colors have the contrast of a photo, and in Cycles ice takes its place in the drink around it, so that light bends as it should. `scene lens` adds what a real lens and film do. A bright card behind a drink makes it glow, and with `unseen` the camera sees the card only through the glass.
+- `world image sunset .6` lights the scene with one of the light images that come with Blender. The image is kept in the file. `world sky 30` is a fine day with the sun that high, `haze 2` makes its shadows softer, and `clouds .4` puts clouds on so much of it. `world sky 16 onto Sofa` turns the sun so that it falls on the sofa, also through a window. With the sun below the horizon, `sky -3`, it is dusk.
+- Pictures follow a camera: the exposure fits the light of the scene and how light the things in it are, `scene white auto` takes a part of the tint out of its light, colors have the contrast of a photo, and in Cycles ice takes its place in the drink around it, so that light bends as it should. `scene lens` adds what a real lens and film do. A bright card behind a drink makes it glow, and with `unseen` the camera sees the card only through the glass.
 - Any modifier, constraint or node can be used by its Blender name, with its Python setting names.
 
 The text can be an argument, a file or standard input, so a single part is one command. Steps after `|` cut, join, drill, bevel and hollow shapes, and the result is always one closed solid:
@@ -250,9 +252,9 @@ built bracket.glb
 Bracket: x -2..2, y -1..1, z -0.2..0.2; closed, 1 piece, 5 holes through
 ```
 
-The report lists up to 20 finished shapes with their measured sizes (12 when a picture is rendered too), so an agent can check a part without looking at it. `noise 3 size 12` is a step too: it makes hills from a plane and rocks from a ball. `puff .07` makes a cushion, `pile .015` a rug or a lawn, and `flute 32 .0014` cuts grooves around a glass or a column, as a round wheel does it. `melt .004` lets the parts of a shape flow into each other like clay, for the handle of a cup. A thin outline with `puff` and then `melt` becomes a carved figure, such as the knight of a chess set.
+The report lists up to 20 finished shapes with their measured sizes (12 when a picture is rendered too), so an agent can check a part without looking at it. `noise 3 size 12` is a step too: it makes hills from a plane and rocks from a ball. `puff .07` makes a cushion, `pile .015` a rug or a lawn, and `flute 32 .0014` cuts grooves around a glass or a column, as a round wheel does it. `arc .05` puts the letters of a text around a dial. What is cut out of a row of boards is cut out of all of them, like out of one wall. `melt .004` lets the parts of a shape flow into each other like clay, for the handle of a cup. A thin outline with `puff` and then `melt` becomes a carved figure, such as the knight of a chess set.
 
-`blendpeek syntax` prints what an agent has to know on one page of 5 KB. `blendpeek syntax photo` is about pictures that should look like photos, and `blendpeek syntax more` has the rest, such as node trees.
+`blendpeek syntax` prints what an agent has to know on one page of 6 KB. `blendpeek syntax photo` is about pictures that should look like photos, and `blendpeek syntax more` has the rest, such as node trees.
 
 Mistakes are reported together, with line numbers and suggestions, and then nothing is written. A text that was part of the command is kept, so only its wrong lines have to be sent again:
 
@@ -313,33 +315,40 @@ Flag: +Cloth
 
 ## How much it saves
 
-![Six renders: a glass of whisky, a living room and a game of chess, each built by Claude with a Python script on the left and with blendpeek on the right](docs/comparison.jpg)
+![Twelve renders of six scenes: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut, each built by Claude once with a Python script and once with blendpeek](docs/comparison.jpg)
 
-Three scenes, each as photo-realistic as possible. Claude Opus 5.5 built each of them in Claude Code, once with a Python script that runs in background Blender (left) and once with blendpeek 0.7.0 (right). Each time a fresh helper agent did it, with the same description and at the same high effort. The Python side was also told where Blender is and to run a script in the background, and the blendpeek side got the page that the plugin gives Claude.
+Six scenes, each as photo-realistic as possible. Claude Opus 5.6 built each of them in Claude Code, once with a Python script that runs in background Blender (left) and once with blendpeek 0.8.0 (right). Each time a fresh helper agent did it, with the same description and at the same effort, the highest. The Python side was also told where Blender is and to run a script in the background, and the blendpeek side got the page that the plugin gives Claude.
 
 | | | tokens written | tokens read | cost |
 |---|---|---|---|---|
-| Whisky | Python | 42,697 | 1,008,712 | $1.52 |
-| | blendpeek | 15,738 | 946,329 | $1.01 |
-| Living room | Python | 72,284 | 1,509,336 | $2.60 |
-| | blendpeek | 18,963 | 1,308,793 | $1.19 |
-| Chess | Python | 70,666 | 1,331,778 | $2.52 |
-| | blendpeek | 31,849 | 1,072,411 | $1.44 |
-| All three | | **64% fewer** | 14% fewer | **45% less** |
+| Whisky | Python | 121,878 | 1,606,648 | $4.06 |
+| | blendpeek | 37,231 | 1,195,205 | $1.60 |
+| Living room | Python | 110,581 | 2,657,397 | $4.34 |
+| | blendpeek | 48,149 | 1,145,621 | $1.87 |
+| Chess | Python | 159,282 | 2,794,025 | $5.63 |
+| | blendpeek | 100,132 | 3,004,818 | $3.85 |
+| Camera | Python | 132,928 | 2,990,149 | $4.44 |
+| | blendpeek | 89,536 | 2,242,293 | $3.42 |
+| Cabin at dusk | Python | 118,684 | 1,866,628 | $4.32 |
+| | blendpeek | 56,588 | 2,033,575 | $2.61 |
+| Donut | Python | 99,905 | 1,354,187 | $3.41 |
+| | blendpeek | 88,302 | 2,980,260 | $3.28 |
+| All six | | **44% fewer** | 5% fewer | **37% less** |
 
-Tokens and costs are those that Claude Code records, at API prices. The pictures were rendered again from the saved files, all with the same settings.
+Tokens and costs are those that Claude Code records, at API prices. The pictures are the ones the helpers delivered.
 
-**Are the pictures as good?** Nearly. Three AI judges, also fresh helper agents, saw the three pairs in mixed order and without names, and chose the one that a person would more likely take for a photo. blendpeek got 4 of the 9 votes: three for the whisky, one for the chess, none for the living room, whose sofa looked too much like boxes. They called eight of the nine choices close or nearly equal. The page for photos has since got a better sofa, which is not in this picture.
+**Are the pictures as good?** Close, but not quite. Three AI judges, also fresh helper agents, saw the six pairs in mixed order and without names, and chose the one that a person would more likely take for a photo. Python won 16 of the 18 comparisons; the whisky went to blendpeek, 2 to 1. They called 13 of the 18 close or nearly equal. For realism they gave Python's pictures 8.1 of 10 points on average and blendpeek's 6.9. What they missed most in blendpeek's: grain in the wood of the chess pieces, clear boards on the cabin's gable, a film strip that isn't flat, plant leaves that don't shine like plastic, and icing that runs down unevenly.
 
 What to know about these numbers:
 
-- blendpeek was improved on these three scenes first, over several rounds with the same judging, so expect less on yours. What you see is the last round. In the first one at this effort it got 2 of 9 votes.
-- It is one run for each picture. Runs of the same scene differ, and so do judges: the same two chess pictures got all three votes for blendpeek from the three judges before.
-- The chess was built two small versions before the other two.
-- At Claude's normal effort 0.6.0 saved more and its pictures were simpler. The middle of three runs for the whisky and the living room together: 23,194 tokens written instead of 76,213 (70% fewer) and $0.95 instead of $2.71 (65% less).
-- Six simpler scenes (a dining table, a campsite, a robot, a desk, a village and an orrery) took 24,793 tokens instead of 65,334 and cost $1.21 instead of $2.29. That was one run each with an earlier build of 0.6.0.
+- blendpeek was improved on these scenes, over five rounds with the same judging, so expect less on yours. What you see is the last round. The donut was new to it in the round before: there it wrote 20% fewer tokens than Python, at the same price.
+- It is one run for each picture, and runs of the same scene differ, so the sums say more than a single line.
+- The Python side was run once and kept, five scenes at the start and the donut in the fourth round. The blendpeek side was run anew in each round.
+- blendpeek isn't faster: its six runs took 153 minutes and Python's 113, with several of them at the same time on one computer.
+- After this round 0.8.0 got slightly rougher ice and two corrections, which the changelog names (a mirrored part, and nodes of a ready-made material).
+- 0.7.0 was measured on the first three of these scenes, with Claude Opus 5.5: 64% fewer tokens written and 45% less cost. On the same three it is now 53% fewer and 48% less, with Claude Opus 5.6.
 
-The scenes are in `examples` as Claude left them: 25 lines for [the whisky](examples/whisky.txt), 61 for [the living room](examples/living-room.txt) and 77 for [the chess](examples/chess.txt), with [the prompts](examples/prompts.md). To build one yourself:
+The scenes are in `examples` as Claude left them: 36 lines for [the whisky](examples/whisky.txt), 42 for [the living room](examples/living-room.txt), 51 for [the chess](examples/chess.txt), 91 for [the camera](examples/camera.txt), 82 for [the cabin](examples/cabin.txt) and 150 for [the donut](examples/donut.txt), with [the prompts](examples/prompts.md). To build one yourself:
 
 ```sh
 blendpeek build examples/whisky.txt -o whisky.blend --render whisky.png

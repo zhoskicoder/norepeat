@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.8.0
+
+Pictures from blendpeek look more like photos, and an agent gets there by itself.
+
+blendpeek:
+
+- Pictures have the contrast of a photo by themselves: more of it in light ones, less where much is dark already. The glow of `scene lens` is weaker and has hardly any color, so that window frames have no blue fringe.
+- The exposure fits what is in focus, not the dark room behind it.
+- `world sky 16 onto Sofa` turns the sun so that it falls on the sofa through the window, and says from where. After a picture of a room the answer says what the sun falls on.
+- Dark pictures no longer have burnt lights beside black shadows: where much is dark, the brightest parts are held back, and the contrast is softer.
+- An evening sky has a wide orange band where the sun went down, and lamps in it are yellow, not pink. It shows itself darker than its light is, as behind a photographer's filter, so that the land under it isn't black.
+- Exposure, contrast and white need no words any more, and the page for agents asks to leave them alone: pictures with numbers of their own were nearly always worse.
+- The pages of a closed book have lines that one can see. Cloth is no longer blotchy from across a room, and a meadow has fewer dry stalks.
+- The grain of wood runs in long lines along the board, as in real wood, instead of short ripples. `worn 2` on wood is an old table: cracks along the grain, darker and paler parts, and the rings of cups.
+- Plaster has a relief that low sun shows. Woods on far hills stand in groups with glades between them.
+- `at 1 2; 3 4; 5 6` puts a copy at each of these places.
+- `text "Hi" .01 | arc .05` puts letters around a dial, `arc -.05` at its lower side.
+- `--near Mug` works with `--render` after `build`, `edit` and `run` too.
+- What is cut out of a row of boards is cut out of all of them where they are, like out of one wall: a gable, or a window.
+- `sofa 2.1x.95x.85` is a sofa with loose cushions, and narrow, `sofa .9x.9x.85`, an armchair. `seats 3` says how many cushions it has. A pillow that is put on one, `on Sofa`, stands on the seat and leans at the back by itself, or at the pillow behind it.
+- The grain of wood and of leather fits small things by itself: it is finer on handles and knobs than on a table, and a camera isn't as coarse as an armchair. On small turned pieces, such as those of a chess set, one still sees little of it.
+- Wood is softer to look at: finer fibers, rings that run in long arcs, and no hard black dots. With `rough .3` it is varnished and mirrors the window, with `.55` it is bare.
+- `worn` now is what use leaves on a thing, and not only an uneven gloss: fine scratches, rubbed edges, dirt in the corners, some dust, and smears on glass. It is as fine on a camera as it has to be. `worn .5` is cared for, `worn 2` old. New leather has the pebbles of real leather, also from near.
+- Landscapes: `hills 90x70x1.2` is land that goes down into the water at an uneven shore, or a mountain far away, with uneven grass; `lake` is calm water that mirrors, with ripples where the wind is; `mist 250` is air that one sees 250 m far in, thinner higher up.
+- `grass | pile .3` is a meadow with thin blades, dry stalks and dark soil under them, `hills … | pile 12` a hill with a wood of tens of thousands of trees, which costs next to nothing, and a `rock` that lies on land is sunk into it.
+- `world sky 24 clouds .4` has clouds on so much of the sky, white by day and pink in the evening, never in front of the sun. After sunset the horizon glows where the sun went down, and the picture stays an evening instead of becoming a pale day.
+- `books .9x.2x.28` is a row of different books that fills that space, with printed backs, some of them leaning.
+- `tree spruce h9`, and pine, birch and olive. Many copies of a tree, a bush, a rock or a plant have three different shapes, so that a wood isn't one tree many times.
+- `on Name` also works for parts of something, which stand on it or on each other however it is turned.
+- Rooms that are lit through a window are brighter, and the sky after sunset is not burnt out though the land under it is dark.
+- Woods have the color that the text gives them. They came out more saturated, single boards nearly twice as much, so that floors and tables looked orange, and dark ones too dark. Curtains, napkins and other thin linen came out darker than their color.
+- Dark scenes are brighter: a bar in the evening had a quarter of the picture almost black, and a street at night nearly all of it. How strong the lights are really doesn't matter now.
+- `scene white auto` takes out a part of the warmth of lamps and of a low sun, as a camera does, more of it in a room than outside, and little of the blue of dusk. It also takes out the pink that lamps and wood give the light: white walls came out mauve, and dark wood reddish. The glow of `scene lens` is only around what is really bright, not a veil over the picture, and its grain is finer.
+- After a picture the report says how large the thing in focus is, `Mug is 39% as high as the picture`, and how dark the picture is if its exposure is one of your own: `middle tone 31%, 3% black`. `edit --render` and `render` say it too.
+- `fill 66% whisky` fills a glass or a bottle to two thirds of what it holds, however deep it is and whatever its shape.
+- Blurred lights, `scatter view 3..6`, are spread more evenly, and their circles stay beside what is in front.
+- Text that is bent around something, `| wrap .035`, keeps all of its letters outside. `torus y` and `torus x` stand upright.
+- Pictures with grass or many trees are ready in half the time. Mist in the sun has no stripes.
+- `| mirror y` after `| rot` or `| move` works on a part with an `add` or a `cut` too. It gave back only the first half, without a word.
+- A line under a ready-made material that names a node together with its type, `Rows: TexBrick(offset=.5) | Scale=2`, changes that node and keeps the rest of it. It put a new one in its place.
+- A camera or a lamp that aims at a thing aims at its middle, not at its foot, and sees all there is, also mountains farther away than a kilometer. Steps after an outline count from the 0 0 0 of that outline, `flute from .004 to .047` too.
+- Fixed: a lathe whose outline ends where it began was open there when it had grooves. A third pillow on a sofa floated above the seat.
+- The answer says which step took everything away and where it is, and when something is added far from the rest. How high a thing is in the picture counts its parts too.
+- Sizes of small things are told to a tenth of a millimeter, and small numbers in nodes with two digits.
+- The report begins with what the camera is about, then what is near it. A `flute` in the wrong place is told where the part is.
+- A tree outside that is only there for its shadow (`unseen`) no longer shows in the glass of the window.
+- `blendpeek syntax photo` has better advice about the camera. A room is taken straight at its back wall, as in a magazine, or from a corner, a thing fills about half of the height, and nothing that was asked for is cut off by the edge. It also says how to work: first the large things in a few lines and a look at them, then part by part. And it has recipes for a garden behind a window and for a cabin by a lake.
+
+The rest:
+
+- `directory` is a small plugin with only the two skills `lean` and `blender`, for the Claude plugin directory, which takes programs and hooks only from Verified organizations. It has no program in it: blendpeek is installed separately. The full plugin is unchanged.
+
 ## 0.7.0
 
 Photo-realistic scenes from blendpeek look better, and need no more text for it.

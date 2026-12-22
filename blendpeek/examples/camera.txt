@@ -1,0 +1,91 @@
+scene 960x540 cycles 128 samples lens .5 white auto
+world image courtyard .5
+light area 160 size 3x2.4 #fff0dc at -2.3 -.45 .95 aim 0 -.45 .95
+material Chrome: steel #d3d2ce rough .25 worn .4
+material Black: #161616 rough .35 worn .5
+material Hide: leather #161616 rough .5 worn .5
+material Ink: #101010 rough .6
+material Pane: #46527a metal rough .04
+material Amber: #7a5a34 metal rough .04
+material Coat1: #6f62ff metal rough .01 alpha .12
+material Coat2: #ffae62 metal rough .01 alpha .12
+material Resin: #3a0d12 rough .12 worn .3
+material Nibgold: gold #dcbc70 rough .2 worn .4
+material OakA: oak #8f7352 rough .5 bump 2 worn 2
+material OakB: oak #7d6345 rough .5 bump 2 worn 2
+material OakC: oak #9d8260 rough .5 bump 2 worn 2
+
+# the room, its floor at -.75, the top of the table at 0
+Room: room 4.2x5.6x2.6 at .5 .6 -.75 plaster #c9bda9 | cut cube 1x1.9x1.5 at -1.65 -.35 .8
+Frame: cube .06x1.9x1.5 at -1.66 -.35 .8 #ece7dc rough .4 | cut cube 1x.89x.69 at -1.66 -.35±.465 .8±.36
+Floor: planks y 4.2x5.6 oak #8a6a4a wide .14 at .5 .6 -.75
+Board_{1} x5: cube 1.9x.3x.03 step 0 0 .37 at -.75 3.22 -.72 walnut #5a3d28
+Sides: cube .03x.3x1.9 at -.75±.95 3.22 .2 walnut #5a3d28
+Row1: books 1.3x.2x.28 at -1 3.18 on Board_1
+Row2: books 1.1x.2x.27 at -.5 3.18 on Board_2
+Chair: sofa .85x.85x.8 at -1.1 1.8 on Floor rot 0 0 25 fabric #6b6a55
+Side: cylinder r.2 h.025 at -.22 2.3 -.3 walnut
+Stem: cylinder r.02 h.43 at -.22 2.3 -.53 walnut
+Base: lathe 0,0 .05,0 (.06,.03) .03,.09 .012,.12 .012,.16 at -.22 2.3 on Side porcelain #4f6b66
+Shade: cone r.12 .08 h.15 at -.22 2.3 -.07 linen #d9a869 glow .1
+Table: planks y 1.8x.87 OakA/OakB/OakC wide .115 gap .003 long 0 at 0 -.02
+
+Notebook: book .19x.13x.016 rot 0 0 4 on 0 leather #6b3a20 bump 1.5 worn 1.2
+Band: cube .0075x.1314x.0168 at .0818 .0057 rot 0 0 4 on 0 fabric .5 #241f1c rough .9 | shell .0006 open left right | bevel .0002 seg 2
+
+Rangefinder: prism 0,-.0175 .0525,-.0175 (.07,0) .0525,.0175 -.0525,.0175 (-.07,0) -.0525,-.0175 h.006 at 0 .012 on Notebook rot 0 0 -12 Chrome | bevel .0009 seg 3
+  Body: prism 0,-.017 .0525,-.017 (.0695,0) .0525,.017 -.0525,.017 (-.0695,0) -.0525,-.017 h.046 at 0 0 .0255 Hide
+  Top: prism y -.07,.048 .07,.048 .07,.063 .0505,.063 (.0487,.0636) .048,.0655 .048,.0705 (.0474,.0719) .046,.0725 -.017,.0725 (-.0184,.0719) -.019,.0705 -.019,.0655 (-.0197,.0636) -.0215,.063 -.07,.063 h.035 Chrome | keep prism 0,-.0175 .0525,-.0175 (.07,0) .0525,.0175 -.0525,.0175 (-.07,0) -.0525,-.0175 h.3 | bevel .0008 seg 3 | cut cube .0145x.006x.0095 at .034 -.0175 .0625 | cut cube .0065x.006x.0055 at -.0085 -.0175 .0625
+  FinderRim: cube .018x.0012x.0128 at .034 -.0177 .0625 Chrome | cut cube .0142x.02x.0092 at .034 -.0177 .0625 | bevel .0004 seg 2
+  Finder: cube .0143x.003x.0093 at .034 -.0155 .0625 Pane | cut sphere r.02 at .034 -.0355 .0625
+  RangeRim: cube .0095x.0012x.0085 at -.0085 -.0177 .0625 Chrome | cut cube .0062x.02x.0052 at -.0085 -.0177 .0625 | bevel .0004 seg 2
+  Range: cube .0063x.0005x.0053 at -.0085 -.0155 .0625 rot -6 0 0 Amber
+  Maker: text "Veltra" .0055 extrude .00004 at .0125 -.01755 .0605 rot 90 0 0 Ink
+  Shoe: cube .0205x.018x.0035 at .0145 .001 .0742 Chrome | cut cube .0186x.04x.0018 at .0145 .001 .0743 | cut cube .0134x.04x.01 at .0145 .001 .0793 | bevel .0003 seg 2
+  Dial: lathe 0,0 .0095,0 .0095,.0034 .0088,.0038 .0084,.004 .0084,.0082 (.0082,.0087) .0077,.0089 0,.0089 at -.0335 .001 .063 Chrome | flute 44 .0004 from .0044 to .0079
+    Speeds: text "B 1 2 4 8 15 30 60 125 250 500" .0017 extrude .00003 at 0 0 .009 Ink | arc .0055
+    Skirt: text "B 2 4 8 15 30 60 125 250 500" .0032 extrude .0001 at 0 -.0095 .0017 rot 90 0 0 Ink | wrap .0095
+  Lever: lathe 0,0 .0092,0 .0092,.0022 (.0088,.0028) .0082,.003 0,.003 at -.0555 .001 .063 Chrome
+    Arm: tube 0,0,.0018 (-.012,.009,.0018) -.026,.0095,.0018 r.0038x.0011 Chrome
+    Thumb: cube .012x.0045x.007 at -.0275 .0095 .0022 Black | bevel .002 seg 4
+    Release: lathe 0,.0022 .001,.0022 .0013,.0032 (.0027,.004) .0043,.0036 .0045,.003 .0045,0 at 0 0 .003 Chrome
+  Rewind: lathe 0,0 .0078,0 .0078,.0015 .007,.0018 .007,.0025 .0086,.0029 .0086,.0105 (.0084,.0112) .0078,.0114 0,.0114 at .0585 0 .063 Chrome | flute 40 .0004 from .0035 to .01
+    Crank: cube .013x.0032x.001 at 0 0 .0118 rot 0 0 25 Chrome | bevel .0004 seg 2
+  Timer: cylinder y r.0052 h.003 at -.04 -.0185 .037 Chrome | bevel .0005 seg 2
+  TimerArm: cube .0045x.0016x.018 at -.04 -.0206 .028 Chrome | bevel .0007 seg 3
+  Catch: cylinder y r.003 h.002 at .031 -.018 .012 Chrome | bevel .0004 seg 2
+  Lug: cylinder x r.002 h.005 at ±.071 0 .054 Chrome
+  Loop: torus r.0045 .0005 at ±.0728 0 .05 y Chrome
+  Lens: lathe 0,0 .0262,0 .0262,.0022 .0255,.003 0,.003 at -.003 -.017 .0285 rot 90 0 0 Chrome
+    Barrel: lathe 0,.002 .0243,.002 .0243,.0108 .0232,.0112 .0232,.0193 .0236,.0197 .0236,.0243 .0226,.0246 .0216,.0249 .0216,.0304 .0222,.0308 .0222,.0393 (.022,.0398) .0215,.04 .0207,.04 .0205,.0395 .0205,.036 .0168,.036 .0168,.02 0,.02 rot 0 0 118 Chrome
+      Stops: text "2   2.8   4   5.6   8   11   16" .0036 extrude .0001 at 0 -.0222 .035 rot 90 0 0 Ink | wrap .0222
+      Depth: text "16 11 8 5.6 4   4 5.6 8 11 16" .003 extrude .0001 at 0 -.0236 .022 rot 90 0 0 Ink | wrap .0236
+    Focus: lathe .023,.0113 .0247,.0113 .025,.0117 .025,.0189 .0247,.0193 .023,.0193 .023,.0113 Black | cut cylinder r.0011 h.0062 x40 ring .0255 at 0 0 .0153
+    Stop: lathe .0214,.025 .0229,.025 .0232,.0253 .0232,.03 .0229,.0303 .0214,.0303 .0214,.025 Chrome | flute 80 .0004 from .0257 to .0297
+    Bezel: lathe 0,.0205 .012,.0205 .0158,.033 .0163,.036 .0166,.0365 .02,.0365 .0203,.0372 .0203,.0388 .02045,.0388 .02045,.0362 .0167,.0362 .0167,.0202 0,.0202 Black
+    Name: text "VELTRA ANASTIGMAT 1:2 f=50mm" .002 extrude .00004 at 0 0 .0366 #d8d4c8 rough .6 | arc .0173
+    Number: text "Nr. 104733" .002 extrude .00004 at 0 0 .0366 #d8d4c8 rough .6 | arc -.0173
+    Iris: lathe .0122,.0222 .006,.022 .006,.0219 .0122,.0219 .0122,.0222 #2a2a2c metal rough .35
+    Rear: lathe 0,.0255 (.0068,.0262) .0125,.0285 .0125,.0245 0,.0245 Coat2
+    Front: lathe 0,.0324 .0157,.0324 (.0085,.0359) 0,.0372 Coat1
+
+
+Pen: lathe 0,.0225 .0046,.0225 (.0044,.03) .0052,.0385 .0058,.0395 .006,.06 .0058,.0885 .0066,.0888 .0069,.11 .0066,.135 (.006,.1445) .0035,.1475 0,.148 at .03 -.135 on 0 rot 0 90 160 Resin
+  Nib: lathe 0,0 .0007,.0015 (.0015,.008) .0037,.0165 .0038,.0235 Nibgold | cut cube .01x.02x.06 at .0055 0 .01 | cut cube .01x.00025x.013 at -.003 0 .0065 | cut cylinder x r.0006 h.02 at -.003 0 .0135 | rot 0 0 -45
+  Feed: lathe 0,.003 .0018,.006 .003,.012 .0034,.0235 Black | cut cube .01x.02x.06 at -.0055 0 .01 | rot 0 0 -45
+  Bands: lathe .0057,.0385 .0062,.0385 .0062,.04 .0057,.04 .0057,.0385 Nibgold
+  Lipring: lathe .0065,.089 .0071,.089 .0071,.0925 .0065,.0925 .0065,.089 Nibgold
+  Clip: cube .0012x.003x.036 at -.0078 0 .12 Nibgold | bevel .0005 seg 3 | rot 0 0 -45
+
+Cam: camera 85 at .235 -.835 .17 aim .022 -.03 .046 | dof .838 5.6
+Canister: cylinder r.0122 h.0433 at .1175 -.03 on 0 #d99c22 rough .3 worn
+  Caps: cylinder r.0127 h.0024 at 0 0 ±.0207 steel worn | bevel .0006 seg 2
+  Hub: cylinder r.0055 h.05 at 0 0 .0033 Black | hole r.0032 depth .006 | bevel .0004 seg 2
+  Lip: cube .0105x.0032x.0405 at .0091 -.0077 0 rot 0 0 35 #d99c22 rough .3 worn | bevel .0006 seg 2
+  Felt: cube .0108x.0011x.036 at .0092 -.0077 0 rot 0 0 35 velvet #161514
+  Stripe: cylinder r.01225 h.0095 at 0 0 -.0145 #1b1a19 rough .3 worn
+  Label: cylinder r.0121 h.03 rot 0 0 -13
+    Brand: text "VELTRA" .0049 extrude .0001 at 0 -.01225 .0095 rot 90 0 0 Ink | wrap .01225
+    Speed: text "PAN 100" .0041 extrude .0001 at 0 -.01225 .0005 rot 90 0 0 Ink | wrap .01225
+    Count: text "36 EXP" .0036 extrude .0001 at 0 -.0123 -.0145 rot 90 0 0 #d9d2bf rough .5 | wrap .0123
+Strip: tube .1241,-.0394,.0217 (.1499,-.0313,.0217) .1757,-.0394,.0217 r.00008x.0175 #4a4038 rough .22 | cut cube .002x.04x.0028 x11 step .00445 0 0 at .1292 -.035 .0217±.0141 | cut cube .05x.04x.0125 at .1785 -.035 .0092 | cut cylinder y r.006 h.04 at .1535 -.035 .0095

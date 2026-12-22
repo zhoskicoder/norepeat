@@ -948,7 +948,7 @@ impl<'a> Builder<'a> {
         let set = |path: &str| sc.string(path).filter(|s| !s.is_empty()).unwrap_or_default();
         let (view, look) = (set("view_settings.view_transform"), set("view_settings.look"));
         let plain = look.is_empty() || look == "None";
-        let usual = view == "AgX" && (plain || look.ends_with("Medium High Contrast"));
+        let usual = view == "AgX" && (plain || look.ends_with("High Contrast"));
         let look = if plain { view } else { format!("{view}, look {look:?}") };
         let view = Some(look.clone()).filter(|l| !usual && !l.is_empty());
         let white = (sc.int("view_settings.flag").unwrap_or(0) & 4 != 0)

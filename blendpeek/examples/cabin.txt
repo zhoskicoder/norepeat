@@ -1,0 +1,82 @@
+scene 960x540 cycles 128 samples lens white 5500
+world sky -3.8 rot 106 clouds .35
+material Dark: pine #4c4138 rough .75
+material Steel: metal #2f3336 rough .4 worn .5
+material Teak: teak #a07a52 rough .6 worn .5
+material Oak: oak #b08652 rough .4
+Land: hills 84x64x1.35 at 24 44 grass #727343 | pile .3
+Tufts x60: plane 1.3x.8 scatter 32x6 scale .5..1.3 rot 0 0 0..360 at 3 16 on Land grass #7a7444 | pile .55
+Reeds x9: plane 1.6x.6 scatter 26x1.5 scale .6..1.2 rot 0 0 -30..30 at -2 13 -.05 grass #77704a | pile .9
+Rocks x28: rock 1.1x.8x.6 scatter 30x5 scale .2..1.3 rot 0 0 0..360 at 4 15 on Land stone #58534b rough 1
+Near x6: plane 1x.5 scatter 2.6x.8 scale .6..1.2 rot 0 0 -30..30 at -3 6.2 -.1 grass #5d5836 | pile .9
+Lake: plane 1600x900 at 0 380 lake
+Woods x230: tree spruce h10 scatter 48x24 gap 1 scale .5..1.15 rot 0 0 0..360 at 10 52 on Land
+Firs x110: tree spruce h13 scatter 48x14 gap 1.5 scale .6..1 rot 0 0 0..360 at 10 57 on Land
+Skirt x12: plane 1x.6 at .5 17.5 on Land step .65 .26 0 scale .6..1.3 rot 0 0 0..360 grass #7a7444 | pile .6
+SkirtL x4: plane 1x.6 at .15 17.9 on Land step -.3 .75 0 scale .6..1.3 rot 0 0 0..360 grass #7a7444 | pile .6
+Young x18: tree spruce h5 scatter 15x10 gap .8 scale .4..1.2 rot 0 0 0..360 at -9 43 on Land
+Shrubs x24: bush h1.3 scatter 56x5 scale .5..1.4 rot 0 0 0..360 at 18 38 on Land leaf #2f3b24
+Shore: hills 620x110x7 at -60 190 #1c2618 | pile 13
+Far: hills 1100x260x75 at -60 460 #25301f | pile 12
+Mist: cube 1100x400x40 at 0 280 20 mist 500
+Cabin: cube 8x5x.2 at 2.2 24 .8 rot 0 0 22 Dark
+  Floor: planks 7.66x4.66 wide .14 oak #b08652 at 0 0 .122
+  Base: cube 7.6x4.6x.7 at 0 0 -.4 concrete #4a4845
+  Room: room 7.7x4.7x2.6 at 0 0 .1 plaster #1d1a18 | cut cube 5.6x1x2.4 at -.7 -2.4 1.2
+  Ceiling: planks 7.66x4.66 wide .13 gap .003 pine #dcbf8e | rot 180 0 0 | move 0 0 2.69
+  PanelBack: planks y 7.66x2.56 wide .13 gap .003 pine #d6b682 | rot 90 0 0 | move 0 2.33 1.4
+  PanelSide: planks y 4.6x2.56 wide .13 gap .003 pine #d6b682 | rot 90 0 -90 | move 3.83 0 1.4
+  BoardsFront: planks y 8.06x2.65 wide .16 gap .018 long 0 Dark | cut cube 5.6x2.35x.3 at -.7 -.2 | rot 90 0 0 | move 0 -2.53 1.425
+  BoardsBack: planks y 8.06x2.65 wide .16 gap .018 long 0 Dark | rot 90 0 180 | move 0 2.53 1.425
+  BoardsLeft: planks y 5.06x4.66 wide .16 gap .018 long 0 Dark | keep prism -2.53,-2.33 2.53,-2.33 2.53,.32 0,2.297 -2.53,.32 h.3 | rot 90 0 -90 | move -4.03 0 2.43
+  BoardsRight: planks y 5.06x4.66 wide .16 gap .018 long 0 Dark | keep prism -2.53,-2.33 2.53,-2.33 2.53,.32 0,2.297 -2.53,.32 h.3 | rot 90 0 90 | move 4.03 0 2.43
+  Corner: cube .09x.09x2.65 at ±4.02 ±2.52 1.425 Dark
+  RoofFront: cube 8.9x3.807x.04 metal #3b4045 rough .35 worn | add cube .014x3.807x.04 x21 step .44 0 centered at 0 0 .035 | rot 38 0 0 | move 0 -1.531 3.594
+  RoofBack: cube 8.9x3.807x.04 metal #3b4045 rough .35 worn | add cube .014x3.807x.04 x21 step .44 0 centered at 0 0 .035 | rot -38 0 0 | move 0 1.531 3.594
+  Deck: cube 8.84x3.77x.03 pine #6b4f35 | rot 38 0 0 | move 0 -1.509 3.567 | mirror y
+  Ridge: prism x -.17,-.128 0,.005 .17,-.128 .17,-.1 0,.033 -.17,-.1 h8.92 at 0 0 4.86 Steel
+  Barge: cube .035x3.86x.2 Steel | rot 38 0 0 | move 4.46 -1.51 3.55 | mirror y | mirror x
+  Gutter: cylinder x r.065 h8.86 at 0 -3.07 2.4 Steel | cut cube 9x.2x.1 at 0 -3.07 2.46
+  Pipe: tube 3.95,-3.07,2.36 3.95,-3.04,2.28 3.95,-2.62,2.02 3.95,-2.6,1.9 3.95,-2.6,-.3 r.035 Steel
+  Flue: cylinder r.11 h1.7 at 2.3 1 5 Steel | add cylinder r.06 h.2 at 2.3 1 5.9 | add cone r.2 .03 h.1 at 2.3 1 6
+  Frame: cube 5.6x.09x2.3 at -.7 -2.47 1.25 pine #1f1c19 rough .45 | cut cube 1.325x.4x2.18 x4 step 1.385 0 centered at -.7 -2.47 1.25
+  Glass: cube 5.5x.008x2.22 at -.7 -2.47 1.25 glass 1.5 rough 0
+  Curtain: tube 0,0,0 (.025,.035,0) .05,0,0 (.075,-.035,0) .1,0,0 (.125,.035,0) .15,0,0 (.175,-.035,0) .2,0,0 (.225,.035,0) .25,0,0 (.275,-.035,0) .3,0,0 (.325,.035,0) .35,0,0 (.375,-.035,0) .4,0,0 r.003x1.14 at -3.42 -2.25 1.26; 1.6 -2.25 1.26 linen #d9cbb2
+  Table: cube 1.9x.9x.045 at -1.1 -.4 .83 Oak | bevel .006 seg 3
+    TableLeg: cube .07x.07x.71 at ±.85 ±.36 -.377 Oak
+  Bench: cube 1.5x.32x.045 at -1.1 -1.05 .54 Oak | add cube .05x.3x.42 at -1.1±.6 -1.05 .31
+  Seat: cube .44x.44x.03 at -1.55 .35 .56; -.65 .35 .56 rot 0 0 -9..9 Oak
+    SeatBack: cube .42x.025x.2 at 0 .21 .36 Oak
+    SeatLeg: cylinder r.017 h.44 at ±.19 -.19 -.23 Oak
+    SeatPost: cylinder r.017 h.92 at ±.19 .21 0 Oak
+  Shade: cone r.27 .17 h.24 at -1.1 -.4 1.86 linen #8a6a40 | shell .002 open top bottom
+  Cord: cylinder r.005 h.76 at -1.1 -.4 2.34 #161616
+  Bulb: sphere r.04 at -1.1 -.4 1.86 glow #ffc58a 3
+  Pendant: light point 5 #ffd8a0 at -1.1 -.4 1.86
+  Shelf: cube 1.8x.3x2.1 at 2.7 2.15 1.15 oak #8a6238 | cut cube 1.72x.26x.37 x5 step 0 0 .405 at 2.7 2.11 .34
+  BooksA: books 1.1x.2x.28 at 2.45 2.13 .295; 2.95 2.13 1.105
+  BooksB: books .9x.2x.26 at 3 2.13 .69; 2.35 2.13 1.5; 2.9 2.13 1.905
+  Jar: lathe 0,0 .06,0 (.1,.08) .05,.2 .06,.24 at 3.3 2.12 .155; 2.1 2.12 .56; 2.05 2.12 .965; 3.2 2.12 1.37 porcelain #d8cfc0/#5f7f86/#b5673c
+  Armchair: sofa .9x.9x.85 at 1.7 -.5 .525 rot 0 0 -25 linen #7d8a86
+  Pole: cylinder r.012 h1.55 at 2.6 .3 .875 Steel | add cylinder r.13 h.02 at 2.6 .3 .11
+  Shade2: cone r.22 .13 h.26 at 2.6 .3 1.7 linen #8a6a40 | shell .002 open top bottom
+  Bulb2: sphere r.035 at 2.6 .3 1.7 glow #ffc58a 3
+  FloorLamp: light point 3.5 #ffd8a0 at 2.6 .3 1.7
+  Art: cube .03x1x.7 at 3.79 .7 1.6 painting
+  Pot: lathe 0,0 .14,0 .19,.36 at -2.7 -1.7 .1 terracotta #8d8a84 | shell .012 open top
+    Fig: plant fig h1.3 leaves 40 at 0 0 .3
+  Terrace: planks 8x2.6 wide .14 gap .006 at 0 -3.84 .07 pine #8f7a62/pine #7e6b56/pine #9d886e rough .7
+  Rim: cube 8.04x.04x.19 at 0 -5.16 -.03 pine #75634f rough .7
+  Post x5: cube .13x.13x.9 step 1.9 0 0 centered at 0 -5.03 -.5 pine #5d4e3f rough .7
+  Step x3: cube 1.6x.32x.05 step 0 -.3 -.18 at -.7 -5.35 -.11 pine #7e6b56 rough .7
+  StepSide: cube .04x1.1x.18 at -.7±.79 -5.66 -.38 rot 31 0 0 pine #6b5a48 rough .7
+  Chair: cube .6x.025x.09 at -1.5 -4.1 .4; .4 -4 .4 rot 0 0 -22..22 Teak
+    Slat x5: cube .1x.02x.76 step .112 0 0 centered at 0 .68 .29 rot -20 0 0 Teak
+    Plank x5: cube .56x.1x.02 step 0 .112 -.03 at 0 .04 .05 rot -15 0 0 Teak
+    Armrest: cube .13x.76x.022 at ±.34 .36 .25 Teak
+    ChairLeg: cube .025x.09x.57 at ±.3 0 -.045 Teak
+    Runner: cube .025x1x.1 at ±.27 .43 -.13 rot -16 0 0 Teak
+  Stack: cube 1.6x1.15x.02 at 3 -2.56 .68 rot 90 0 0 Dark
+    Log x11x4: cylinder r.076 h.34 step .145 .25 centered at 0 -.06 .18 scale .82..1.1 pine #86684a/pine #75593d/pine #927350/bark #5b4a3a
+    LogB x10x4: cylinder r.076 h.34 step .145 .25 centered at 0 .065 .18 scale .82..1.1 pine #7d6043/pine #8c6d4b/pine #6d5239
+Cam: camera 35 at 0 0 1.6 aim 0 24 1.6 | dof Cabin 1.8

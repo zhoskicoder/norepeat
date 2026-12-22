@@ -1,6 +1,6 @@
-# The prompts of the three scenes
+# The prompts of the six scenes
 
-Each picture was made by a fresh helper agent of Claude Code. It got this start, and one of the three descriptions below:
+Each picture was made by a fresh helper agent of Claude Code. It got this start, and one of the six descriptions below:
 
 > Build a scene in Blender (meters, Z up), as photo-realistic as you can: it should pass for a photo.
 >
@@ -52,3 +52,38 @@ A game of chess in progress, by the window.
 - Beside the board: four captured pieces, one of them lying on its side, and an old analog chess clock of dark wood with two white dials and brass rims.
 - Light: soft daylight from a window on the left, so that shadows fall to the right. The room behind is dim and out of focus.
 - Camera: 85 mm, low, looking across the board, focused on the light king. The pieces in front and at the back are blurred.
+
+## The camera
+
+An old film camera on a desk.
+
+- Camera: a 35 mm rangefinder of about 1960, 14 cm wide, 8 cm high and 3.5 cm deep without its lens. A body with rounded ends, covered in black grained leather, with top and bottom plates of satin chrome. On top a shutter dial with engraved marks, a release button, a film advance lever and an accessory shoe. In front a viewfinder window, a rangefinder window, and a lens 5 cm wide and 4 cm long with knurled rings and coated glass that mirrors the window.
+- It stands on a closed notebook of brown leather with an elastic band, turned a little.
+- Beside it: a roll of 35 mm film in its metal canister with some film pulled out, and a fountain pen.
+- Table: old oak planks with visible grain and wear.
+- Light: soft daylight from a window on the left, a little warm. The room behind is blurred.
+- Camera: 85 mm, low and close, focused on the front of the lens, the background soft.
+
+## The cabin
+
+A small cabin by a lake at dusk.
+
+- Cabin: 8 x 5 m with a gable roof, walls of dark vertical boards, a metal roof with standing seams, a large window front toward the lake, and a wooden terrace with two chairs. Warm light is on inside. Through the glass one sees a table, a lamp and a shelf.
+- Ground: a meadow with uneven grass and some rocks, which falls gently to the water.
+- Lake: calm water with small ripples that mirrors the cabin and the sky.
+- Behind: a dense forest of conifers, and hills in the haze behind it.
+- Light: the sky after sunset, blue above and a little orange at the horizon.
+- Camera: 35 mm, 1.6 m above the water on the near side of the lake, the cabin a little right of the middle.
+
+## The donut
+
+A glazed donut for breakfast.
+
+- Donut: a ring donut 9 cm wide and 3.5 cm high, slightly uneven, golden brown with a lighter band around its middle. Pink icing on top, smooth and glossy, runs down the sides in uneven drops.
+- On the icing: about 120 sprinkles in six colors, short rods with round ends, that lie flat on it in all directions.
+- It lies on a white ceramic plate 18 cm wide with a raised rim. On the plate are a few crumbs and three sprinkles.
+- Behind it on the left: a coffee cup on a saucer, with black coffee in it and a teaspoon on the saucer. On the right a second donut with chocolate icing, out of focus.
+- Table: a kitchen counter of pale marble with gray veins, polished. Under the plate lies a folded linen napkin.
+- Behind, blurred: a kitchen wall of white tiles with a wooden shelf.
+- Light: soft morning light from a window on the left, a little warm.
+- Camera: 70 mm, a little above the table, close, focused on the front edge of the icing.

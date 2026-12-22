@@ -623,3 +623,21 @@ fn both_programs_have_the_same_rules() {
     let claude = body(include_str!("../skills/lean/SKILL.md"));
     assert_eq!(claude, body(include_str!("../codex/skills/lean/SKILL.md")));
 }
+
+/// The Claude plugin directory takes only skills from most people, so `directory` is a plugin with nothing else.
+#[test]
+fn the_directory_version_has_the_same_skills() {
+    let body = |t: &'static str| t.split("\n---").nth(1).unwrap().replace('\r', "");
+    assert_eq!(
+        body(include_str!("../skills/lean/SKILL.md")),
+        body(include_str!("../directory/skills/lean/SKILL.md"))
+    );
+    let page = |t: &'static str| {
+        let t = t.replace('\r', "").replace("```text\n", "").replace("\n```", "");
+        t.split_once("## TEXT").unwrap().1.trim().to_string()
+    };
+    assert_eq!(
+        page(include_str!("../skills/blender/SKILL.md")),
+        page(include_str!("../directory/skills/blender/SKILL.md"))
+    );
+}

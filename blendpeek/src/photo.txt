@@ -1,22 +1,33 @@
 # For a picture that should look like a photo. The scene on this page makes one.
 
+# Work in rounds and with your eyes, not ahead in your head. Planning a whole scene first costs more than all the rest together, and a picture
+#  shows at once what is wrong. A small one takes ten seconds and costs as much as six lines of text:
+#  - Right after reading this: the large things, the light and the camera, in 15 lines or fewer and round numbers, built with
+#    --render view.png --render-size 640x360. Look at it.
+#  - Then the main thing as it really is, part by part, and what else belongs there, with real materials. Look.
+#  - Then what looks least real, a few lines at a time with edit, two or three times; --near Mug after --render shows only that, from near.
+#    Last the large one: blendpeek render desk.blend desk.png 1920x1280. 128 samples are enough, because the noise is taken out.
+
 # 1. One main light, large or warm, from the side or from behind: a window, the sun, an area light. Little else. Lights only
-#    count beside each other: the exposure fits itself, also to how light things are, and white auto takes half of the tint
-#    out of the light. Glass and metal also need a world image to mirror. Not too hard: a sunny room wants a sky with haze 2.
-# 2. A camera as a person holds it: low, close, lens 50 to 100, dof on what the picture is about, something blurred far
-#    behind it and something cut off by the edge. A whole room: 24 to 30, level, straight at its back wall.
+#    count beside each other, because exposure, contrast and white fit themselves, as in a camera. Leave all three alone: they fit what photos have,
+#    and pictures with an exposure, a look or a white of their own were worse nearly every time. Glass and metal also need a world image to mirror.
+# 2. A camera as a person holds it. All that was asked for is in the picture, large enough to see what it is, and nothing of it hidden or cut off
+#    by the edge; together it fills two thirds of the width. For a thing: lens 85, low and close, the thing about half as high as the picture, a little
+#    beside the middle, dof on it, and something blurred far behind it. For a room: lens 24, 1.2 high and level, straight at the back wall
+#    as in a magazine, with the window at one side and all furniture in view, or from one corner into the other.
 # 3. True sizes, and no sharp edges: bevel .002 seg 3, arcs in outlines. Cups and pots are hollow (shell) and filled (fill), and
-#    a pane of glass reaches 1 cm into its frame. Black is neutral, #161616: a bluish one looks navy in metal.
-#    Soft things from pillow, napkin, or puff on cloth: a sofa of cubes of fabric, its seats .2 thick | bevel .08 seg 8 | puff .05, its arms .22 wide | bevel .1 seg 8 | puff .035; less looks like a box. A floor of boards in several tones: planks y 5x6 oak #b79d7d/oak #a68a69/oak #c6ae8f. One of the real materials on everything large, and what is used is worn.
+#    a pane of glass reaches 1 cm into its frame. Black is neutral, #161616: a bluish one looks navy in metal. Soft things are ready-made:
+#    sofa, pillow, napkin, towel; any other of cubes of fabric | bevel .08 seg 8 | puff .05, less looks like a box. A floor of boards in
+#    several tones: planks y 5x6 oak #b79d7d/oak #a68a69/oak #c6ae8f. One of the real materials on everything, also on small parts, and worn on all that
+#    people use, metal and leather too: fine scratches, rubbed edges, dirt in the corners, some dust. Without it things look like new plastic. worn .5 is cared for, worn 2 old.
 # 4. Nothing quite straight, even or twice the same: rot 0 0 -9..9, scale .9..1.1, a pencil put down askew. And what people
 #    have there: the cord of a lamp and its socket, a handle on the window, a patterned rug, the shadow of a tree on the wall.
-# 5. Build it with --render view.png --render-size 640x360 and look. What looks least real? Correct that with edit and look
-#    again, two or three times; blendpeek render desk.blend mug.png 480x270 --near Mug shows one thing from near. Then the large one: blendpeek render desk.blend desk.png 1920x1280. 128 samples are enough,
-#    because the noise is taken out.
+# 5. Too dark or too bright is a matter of the lights beside each other, or of the colors of the things: change those. Light things in a sunny room and dark ones
+#    in a bar are right as they are. The answer says how high the thing is in the picture.
 
 scene 960x640 cycles 128 samples lens white auto
 world image courtyard .6
-light sun 5 size 1.5 #ffd2a0 at -3 -.75 2.4 aim 0 1 .8                # low, through the window
+light sun 5 size 1.5 #ffd2a0 at -3 -.3 2.4 aim 0 1 .8                # low, through the window
 Room: room 3.4x3x2.6 plaster #ddd5c8 | cut cube 1x1.4x1.5 at -1.75 -.1 1.55
 Frame: cube .05x1.4x1.5 at -1.75 -.1 1.55 #efebe2 rough .4 | cut cube 1x.62x.67 at -1.75 -.1±.34 1.55±.36
 Floor: planks y 3.4x3 oak wide .14
@@ -25,31 +36,43 @@ Mug: lathe 0,0 .036,0 (.0395,.001) .041,.005 .041,.093 at -.02 .96 on Desk rot 0
   Handle: tube .039,0,.074 (.074,0,.05) .04,0,.018 r.0065x.0035 porcelain #a9bcc4
   Coffee: fill .078 coffee
 Books x3: book .16x.23x.024 step 0 0 .024 rot 0 0 -9..9 on Desk at -.34 1.2 #8a4632/#d8cdb6/#46636e
-Vase: lathe 0,0 .03,0 (.034,.002) .035,.02 (.028,.1) .014,.15 (.0135,.17) .016,.18 at .22 1.24 on Desk glass 1.5 rough 0 | shell .0015 open top
+Vase: lathe 0,0 .03,0 (.034,.002) .035,.02 (.028,.1) .014,.15 (.0135,.17) .016,.18 at .15 1.24 on Desk glass 1.5 rough 0 | shell .0015 open top
   Water: fill .06
   Twig: branch h.42 at 0 0 .005
 Note: book .13x.19x.01 at .1 .86 on Desk rot 0 0 24 #2d3b45
 Pencil: cylinder x r.0035 h.17 sides 6 at .11 .87 on Note rot 0 0 52 #d9a521
-Cam: camera 70 at .34 -.18 1.12 aim 0 1 .81 | dof Mug 2.8
+Cam: camera 85 at .46 .08 .96 aim .055 1.02 .8 | dof Mug 2.8
 
 # More words for it
 #  scene lens         what a lens and film do: a glow around what is bright, darker corners, grain; lens .5  half of that
-#  scene white 5400   this many kelvin count as white, less makes it bluer; without white, lamps and a low sun stay orange: a bar
-#  scene exposure auto -.5   darker than what fits, .5 brighter; exposure 1.2 stays, so that pictures compare    caustics   light through glass, slow
+#  scene without white: lamps and a low sun stay orange, for a bar; white 5400 counts this many kelvin as white, less makes it bluer
+#  scene exposure 1.2   stays, so that pictures compare    caustics   light through glass, slow
 #  world sky 24 rot 200 seen 2 haze 2   a low sun through thin haze: soft shadows, not too much contrast; haze 0 is clear and hard
-#  world image interior .3 seen 4   gives light .3, and shows itself as bright as 4 in a window, whatever its light; a sky too. A dark room: .05 seen .15
-#  Behind a window a photo looks real, and a hedge or a lawn that you build doesn't: world image forest .5 seen 2.5 for a garden, city for a street, with
-#    light sun 5 size 1.2 #ffd0a0 at -6 2 3.6 aim 0 1.6 .6 as its low sun. A tree outside then only for its shadow: unseen
+#  world sky 24 rot 200 clouds .4       .4 of the sky, never in front of the sun; clouds .4 2 gives others. A sky that one sees needs some, or it is an empty gradient
+#  world image interior .3 seen 4   gives light .3, and shows itself as bright as 4 in a window, whatever its light; a sky too. A dark bar: .07 seen .03, more makes the dark bluish
+#  A sunny room: world sky 16 onto Sofa haze .5 clouds .2 with white auto, and no light sun, which would be a second one. The sun then stands where it falls on that through the window,
+#    and the answer says from where and on what else. Behind the window a garden, built, because a world image looks smeared there, and in light colors, because outside it is brighter than a photo holds; no tree where the sun comes from, or a small one: Terrace: cube 2.5x8x.04 at -3.9 .4 -.04 concrete #d9d3c7    Lawn: plane 24x26 at -17 0 -.1 grass #93a85c | noise .15 size 5 | pile .05
+#    Hedge: bush 1.2x16x1.9 at -13 0 on Lawn leaf #8ea65c    Tree: tree h7 at -9.5 2.6 on Lawn leaf #a3b56a    Shrub x5: bush h.8 at -11 -4..5 on Lawn scale .6..1.3 leaf #9caf6b
 #  light area 20 size .6 spread 60   a narrower beam    light sun 3 size 5   softer shadows, in degrees
 #  camera 28 shift 0 .1   shows more above, 0 -.07 more floor, and walls stay upright    camera 85 blades 7   corners on blurred lights
-#  Far x16: sphere r.04 scatter view 3..6 scale .4..1.5 glow #ff8c28 1..4   blurred lights, 3 to 6 from the camera; brighter ones turn white
-#  Near x8: sphere r.01 scatter view 1.5..2.5 glow #ff9a3c 1..3   and these become smaller circles; begin behind the table
+#  Far x16: sphere r.04 scatter view 3..6 scale .4..1.5 glow #ffb45e/#ffcb8c/#ff9a40 .8..2.4   blurred lights, 3 to 6 from the camera, spread evenly beside what is in front; only orange ones look cheap, brighter ones turn white, and small ones need more: r.01 glow 10..25
+#  Near x8: sphere r.01 scatter view 1.5..2.5 glow #ffb766 1..3   and these become smaller circles; begin behind the table
 #  Rye: fill .035 whisky   2 mm higher at the glass, and in its own color: whisky, wine, white wine, beer, tea, coffee, cola, olive oil, honey, juice, milk; any other: glass 1.34 #c73 rough 0
 #  Ice: ice .04 at 0 0 .042 rot 14 -9 28   a cube that melts; the drink closes around it. For a glass at 0 0 that glows, with clear ice and a sheen on the table (dark wood, rough .3, its boards running away from the camera, so that the grain shows):
-#    light area 40 size 1x.7 #fff0e0 at -.9 .5 .5, and two small warm ones low behind it, light area 14 size .35x.5 #ffd9ae at -.48 .64 .25 aim 0 0 .05
-#    and light area 6 size .3x.4 #ffcf9a at .4 .5 .25 aim 0 0 .04. A light right behind the glass lies on the ice like a plate of stone
-#  Meadow: plane 60x60 grass | noise .4 size 5 | pile .08    Rocks x9: rock .5 scatter 9x4 scale .3..1.5 rot 0..360 at 0 0 .08   half in it
+#    light area 40 size .7x.7 #ffe2c0 at -.75 .75 .8, and two small warm ones behind it, light area 30 size .3x.3 spread 70 #ffcf9a at -.5 .8 .5 and
+#    light area 12 size .3x.4 #ffd0a0 at .4 .45 .3, all with aim 0 0 .05. One lower or larger burns the table out, and one right behind the glass lies on the ice like a plate of stone
+#  Outside: Land: hills 90x70x1.1 at 14 33 grass #5b5f38 | pile .35   a meadow with dry stalks that ends in an uneven shore at height 0    Lake: plane 1600x900 at 0 380 lake   begins there
+#    Woods x130: tree spruce h10 scatter 62x26 gap 1.4 scale .5..1.25 rot 0 0 0..360 at 16 33 on Land    Rocks x24: rock 1.1x.8x.6 scatter 40x5 scale .2..1.4 rot 0 0 0..360 at 4 2 on Land   sunk into the shore
+#    Shore: hills 620x110x7 at -60 190 #1c2618 | pile 13   the wood across the lake, thousands of trees: single ones farther away than 60 look cut out of paper
+#    Reeds x7: plane 1.6x.6 scatter 26x1.5 scale .6..1.2 rot 0 0 -30..30 at 0 -.4 -.05 grass #77704a | pile 1    Far: hills 1100x260x55 at -60 460 #25301f | pile 12   with a wood of trees 12 high
+#    Mist: cube 1100x400x30 at 0 280 15 mist 500   one sees that far in it, farther higher up; a third of that already pales things, and two mists add up
+#    world sky -2 rot 90 clouds .4   the sun below the horizon behind all that: dusk, blue with an orange glow where it went down and on the clouds, for lit windows, behind
+#    which a lamp of 3 to 5 is enough; -5 is bluer, almost without the glow. sky 6 rot 200 clouds .4 is low and golden from behind the camera
 #  Card: plane .08x.035 at 0 .06 .03 rot 90 0 0 glow #ffd2a0 .8 unseen   close behind a drink without ice, which then glows; as wide as the glass and as high as the liquid, and the same behind a bottle. Its edges are soft, and it casts no shadow; in ice it would show as a yellow piece
 #  Label: cube .07x.0004x.035 at 0 -.035 .04 paper | wrap .035   bent around a jar of that radius at 0 0; text too
-#  after | : flute 32 .0014 from .004 to .047   grooves of cut glass    pile .015   a rug, a lawn    fur .03   hairs all around
+#  Fields x8x8: cube .044x.044x.003 step .044 .044 centered maple/walnut/maple #d9b98c/walnut #4a3222   a chessboard whose fields are not all alike
+#  Row: books .9x.2x.28 on Shelf   that much space full of different books with printed backs to the front, -Y; colors after it if they matter: #7c2f22/#d9ccb0
+#  Film: tube .1,-.24,0 (.15,-.27,0) .2,-.24,0 (.21,-.22,0) .19,-.21,0 r.0001x.0175 #3a322e rough .25   a strip that stands on its edge, .035 high, and curls
+#  Notebook: book .14x.21x.018 leather #6b3a22 worn    Ring: text "ANASTIGMAT 1:2" .003 extrude .0001 | arc .017   letters around a lens or a dial, the middle one on top; arc -.017 at its lower side
+#  after | : flute 32 .0014 from .004 to .047   grooves of cut glass    pile .015   a rug, .05 a lawn    fur .03   hairs all around
 #  A lamp: glow on the bulb, and a light point in it; its shade linen | shell .002 open top bottom

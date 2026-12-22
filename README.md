@@ -2,12 +2,12 @@
 
 A plugin for Claude Code and Codex that saves tokens. It works by itself in every chat, builds Blender scenes from short text instead of Python scripts, and shows where your tokens really go. Written in Rust, with a small JavaScript module for the start of a chat. It runs on your computer and sends nothing anywhere.
 
-Measured with Claude Opus 5.5 at API prices, against the same Claude without it ([how](#how-much-it-saves)):
+Measured at API prices, against the same Claude without it ([how](#how-much-it-saves)):
 
 | | tokens written | cost |
 |---|---|---|
 | seven small programming jobs | 25% fewer | **55% less** |
-| three photo-realistic Blender scenes | 64% fewer | **45% less** |
+| six photo-realistic Blender scenes | 44% fewer | **37% less** |
 
 In Claude Code it does six things, and you don't have to do anything for the first four:
 
@@ -59,14 +59,14 @@ Ask for what you want, for example "make a glass of whisky in Blender". Claude w
 
 ```text
 Whisky: fill .035 whisky
-Ice: ice .045 at .002 0 .046 rot 14 -10 31
+Ice: ice .045 at 0 0 .043 rot 14 -9 28
 ```
 
-![Six renders: a glass of whisky, a living room and a game of chess, each built by Claude with a Python script on the left and with blendpeek on the right](blendpeek/docs/comparison.jpg)
+![Twelve renders of six scenes: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut, each built by Claude once with a Python script and once with blendpeek](blendpeek/docs/comparison.jpg)
 
-On the left Claude wrote Python, on the right it used blendpeek: 64% fewer tokens for all three, and 45% cheaper.
+In each pair Claude wrote Python on the left and used blendpeek on the right: 44% fewer tokens written for all six, and 37% cheaper.
 
-The whole whisky scene is [25 lines](blendpeek/examples/whisky.txt), the living room is [61](blendpeek/examples/living-room.txt), and the chess is [77](blendpeek/examples/chess.txt). Claude changes a scene with a few more lines. What the text has no words for, such as a rig or a simulation, goes through `blendpeek run`, which takes Python and answers just as briefly. Mistakes come back with their line numbers before anything is written, and the answer to a small build lists the finished sizes, so a part can be checked without a picture.
+The whole whisky scene is [36 lines](blendpeek/examples/whisky.txt), the living room is [42](blendpeek/examples/living-room.txt), and the chess is [51](blendpeek/examples/chess.txt). Claude changes a scene with a few more lines. What the text has no words for, such as a rig or a simulation, goes through `blendpeek run`, which takes Python and answers just as briefly. Mistakes come back with their line numbers before anything is written, and the answer to a small build lists the finished sizes, so a part can be checked without a picture.
 
 blendpeek also works without the plugin and without Claude. [Its own page](blendpeek/README.md) has all commands, the text format, and how to see `.blend` files in `git diff`.
 
@@ -98,14 +98,14 @@ What else that report showed, which only you can change:
 - **Lost caches.** 8.5% of the cost was sending a whole chat again because its cache was gone, most of it after a break of more than an hour or a change of model in a running chat.
 - **Codex.** In chats from the Codex desktop app (about 2,100 turns), 1.6% of all input was repeated output, and there the plugin can't remove it.
 
-**Blender.** A glass of whisky, a living room and a game of chess, as photo-realistic as possible. Claude Opus 5.5 built each of them once with a Python script and once with blendpeek, from the same description. Each time a fresh helper agent did it, at the same high effort:
+**Blender.** Six scenes, as photo-realistic as possible: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut. Claude Opus 5.6 built each of them once with a Python script and once with blendpeek, from the same description. Each time a fresh helper agent did it, at the same effort (the highest):
 
 | | tokens written | tokens read | cost |
 |---|---|---|---|
-| Python scripts | 185,647 | 3,849,826 | $6.65 |
-| blendpeek | 66,550 (**64% fewer**) | 3,327,533 (14% fewer) | $3.65 (**45% less**) |
+| Python scripts | 743,258 | 13,269,034 | $26.20 |
+| blendpeek | 419,938 (**44% fewer**) | 12,601,772 (5% fewer) | $16.63 (**37% less**) |
 
-Are the pictures as good? Three AI judges saw the pairs without knowing which was which. blendpeek got 4 of the 9 votes: all three for the whisky, one for the chess, none for the living room. They called eight of the nine choices close or nearly equal. blendpeek was improved on these scenes first, so expect less on yours. [All runs and what to know about them](blendpeek/README.md#how-much-it-saves)
+Are the pictures as good? Close, but not quite. Three AI judges saw the pairs without knowing which was which, and preferred Python's picture in 16 of 18 comparisons, though they called 13 of the 18 close or nearly equal. Only the whisky went to blendpeek, 2 to 1. blendpeek was improved on these scenes first, so expect less on yours. [All runs and what to know about them](blendpeek/README.md#how-much-it-saves)
 
 ## Compared with token-optimizer-mcp
 

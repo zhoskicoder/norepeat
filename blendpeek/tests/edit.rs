@@ -301,7 +301,7 @@ fn a_new_picture_may_replace_the_last_one_but_no_other_file() {
     assert_ne!(one, d.bytes("a.png"));
     // Only a picture: the file stays as it is.
     let now = d.bytes("r.blend");
-    assert_eq!(d.ok(&["edit", "r.blend", "", "--render", "b.png", size[0], size[1]]), "rendered b.png\n");
+    has(&d.ok(&["edit", "r.blend", "", "--render", "b.png", size[0], size[1]]), &["rendered b.png\nmiddle tone"]);
     assert_eq!(d.bytes("r.blend"), now);
     std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/table.png"), d.0.join("mine.png")).unwrap();
     let mine = d.bytes("mine.png");

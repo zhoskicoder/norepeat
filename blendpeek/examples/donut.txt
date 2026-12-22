@@ -1,0 +1,150 @@
+scene 960x540 cycles 128 samples lens white auto
+world image courtyard .6
+light area 50 size .9x1 #ffe0ba at -1.7 .55 .75 aim 0 .55 .75
+light sun 2.3 size 9 #ffd3a0 at -3 1.2 1.7 aim 0 0 0
+
+# materials
+material Dough:
+  Co: TexCoord
+  Sep: SeparateXYZ | Vector<-Co.Object
+  Big: TexNoise | Vector<-Co.Object, Scale=75, Detail=4
+  Wave: Math(MULTIPLY_ADD) | Value[0]<-Big.Factor, Value[1]=.009, Value[2]<-Sep.Z
+  High: MapRange | Value<-Wave.Value, From Min=-.013, From Max=.022
+  Tone: ValToRGB(stops 0:#5a3110 .18:#8a4f1c .3:#b0712f .38:#e2bd82 .48:#efd5a2 .57:#c48d46 .7:#955a24) | Fac<-High.Result
+  Fine: TexNoise | Vector<-Co.Object, Scale=420, Detail=8, Roughness=.68
+  Mott: MapRange | Value<-Fine.Factor, From Min=.3, From Max=.7, To Min=.74, To Max=1.16
+  Crust: HueSaturation | Color<-Tone.Color, Value<-Mott.Result
+  Dent: Bump | Height<-Fine.Factor, Strength=.6, Distance=.0012
+  Skin: BsdfPrincipled | Base Color<-Crust.Color, Roughness=.48, Normal<-Dent.Normal, Subsurface Weight=.15, Subsurface Scale=.003
+material Sugar:
+  Info: ObjectInfo
+  Pick: ValToRGB(CONSTANT stops 0:#d3203a .17:#f6bd1e .34:#1f86cf .5:#f8f5ee .67:#4aa53c .84:#ef6c14) | Fac<-Info.Random
+  Skin: BsdfPrincipled | Base Color<-Pick.Color, Roughness=.32
+material Pink: #ed80a3 rough .08 coat .8 "Subsurface Weight" .25 "Subsurface Scale" .004
+material Choc: #2a130a rough .1 coat .4
+material Crumb: #c4955a rough .8
+material Glazed: porcelain #8ea2a6
+material Wall: tiles #f3f1eb
+  Rows: TexBrick(offset=.5) | Vector<-At.Vector, Color1=(0,0,0), Color2=(1,1,1), Mortar=(.2,.2,.2), Scale=1, Mortar Size=.003, Mortar Smooth=.3, Brick Width=.15, Row Height=.075
+  Light: | To Min=.84, To Max=1.06
+material Stone: marble .4 #e9e7e3 rough .07
+  Thin: | To Min=.95
+  Wide: | To Min=.75
+  Some: | To Min=.5
+  Gray: | To Max=.5
+
+# shapes made with nodes: the same unevenness on dough and icing
+nodegroup Uneven (geometry): in [Geometry] out [Geometry]
+  Pos: InputPosition
+  W: TexNoise | Vector<-Pos.Position, Scale=30, Detail=2, Roughness=.35
+  Mid: VectorMath(SUBTRACT) | Vector[0]<-W.Color, Vector[1]=(.5,.5,.5)
+  Small: VectorMath(SCALE) | Vector[0]<-Mid.Vector, Scale=.007
+  Move: SetPosition | Geometry<-Group Input.Geometry, Offset<-Small.Vector
+# a whole ring that lies just inside the dough where there is no icing: an edge, and 17 drops of random place, width and length
+nodegroup Glaze (geometry): in [Geometry, Seed=0, Skin:Material] out [Geometry]
+  Sheet: MeshGrid | Size X=1, Size Y=1, Vertices X=1100, Vertices Y=440
+  Pos: InputPosition
+  Uv: SeparateXYZ | Vector<-Pos.Position
+  T: Math(MULTIPLY) | Value[0]<-Uv.X, Value[1]=6.283185
+  Ct: Math(COSINE) | Value[0]<-T.Value
+  St: Math(SINE) | Value[0]<-T.Value
+  Phi: Math(MULTIPLY_ADD) | Value[0]<-Uv.Y, Value[1]=6.283185, Value[2]=1.570796
+  B: Math(MULTIPLY) | Value[0]<-Phi.Value, Value[1]=.018
+  Dir: CombineXYZ | X<-Ct.Value, Y<-St.Value, Z<-Group Input.Seed
+  N2: TexNoise | Vector<-Dir.Vector, Scale=2.3, Detail=1
+  Edge: MapRange | Value<-N2.Factor, From Min=.3, From Max=.7, To Min=.0095, To Max=.0035
+  Cell: Math(MULTIPLY_ADD) | Value[0]<-Uv.X, Value[1]=17, Value[2]=8.5
+  Id: Math(FLOOR) | Value[0]<-Cell.Value
+  In: Math(FRACT) | Value[0]<-Cell.Value
+  Own: Math(MULTIPLY_ADD) | Value[0]<-Group Input.Seed, Value[1]=37, Value[2]<-Id.Value
+  Rnd: TexWhiteNoise(1D) | W<-Own.Value
+  Rs: SeparateXYZ | Vector<-Rnd.Color
+  Mid: MapRange | Value<-Rs.X, To Min=.33, To Max=.67
+  Wide: MapRange | Value<-Rs.Y, To Min=.0026, To Max=.0049
+  Low: MapRange | Value<-Rs.Z, To Min=.004, To Max=-.0095
+  Off: Math(SUBTRACT) | Value[0]<-In.Value, Value[1]<-Mid.Result
+  A: Math(MULTIPLY) | Value[0]<-Off.Value, Value[1]=.0165
+  Dn: Math(SUBTRACT) | Value[0]<-Low.Result, Value[1]<-B.Value
+  Dm: Math(MAXIMUM) | Value[0]<-Dn.Value, Value[1]=0
+  Va: CombineXYZ | X<-A.Value, Y<-Dm.Value
+  Vb: CombineXYZ | X<-A.Value, Y<-Dn.Value
+  La: VectorMath(LENGTH) | Vector[0]<-Va.Vector
+  Lb: VectorMath(LENGTH) | Vector[0]<-Vb.Vector
+  Run: Math(SUBTRACT) | Value[0]<-Wide.Result, Value[1]<-La.Value
+  Top: Math(SUBTRACT) | Value[0]<-B.Value, Value[1]<-Edge.Result
+  Out: Math(SMOOTH_MAX) | Value[0]<-Run.Value, Value[1]<-Top.Value, Value[2]=.005
+  Hole: Math(SUBTRACT) | Value[0]=.053, Value[1]<-B.Value
+  F: Math(SMOOTH_MIN) | Value[0]<-Out.Value, Value[1]<-Hole.Value, Value[2]=.003
+  Q: MapRange | Value<-F.Value, From Min=0, From Max=.0025
+  Q2: Math(SUBTRACT) | Value[0]=2, Value[1]<-Q.Result
+  Q3: Math(MULTIPLY) | Value[0]<-Q.Result, Value[1]<-Q2.Value
+  P: Math(SQRT) | Value[0]<-Q3.Value
+  Drop: MapRange(SMOOTHSTEP) | Value<-Lb.Value, From Min=.008, From Max=0, To Min=.0024, To Max=.0034
+  R: Math(MULTIPLY_ADD) | Value[0]<-Drop.Result, Value[1]<-P.Value, Value[2]=.0159
+  Cp: Math(COSINE) | Value[0]<-Phi.Value
+  Sp: Math(SINE) | Value[0]<-Phi.Value
+  Far: Math(MULTIPLY_ADD) | Value[0]<-Cp.Value, Value[1]<-R.Value, Value[2]=.0275
+  X: Math(MULTIPLY) | Value[0]<-Far.Value, Value[1]<-Ct.Value
+  Y: Math(MULTIPLY) | Value[0]<-Far.Value, Value[1]<-St.Value
+  Z: Math(MULTIPLY) | Value[0]<-Sp.Value, Value[1]<-R.Value
+  New: CombineXYZ | X<-X.Value, Y<-Y.Value, Z<-Z.Value
+  W: TexNoise | Vector<-New.Vector, Scale=30, Detail=2, Roughness=.35
+  Half: VectorMath(SUBTRACT) | Vector[0]<-W.Color, Vector[1]=(.5,.5,.5)
+  Small: VectorMath(SCALE) | Vector[0]<-Half.Vector, Scale=.007
+  Keep: StoreNamedAttribute(FLOAT POINT) | Geometry<-Sheet.Mesh, Name="cover", Value<-P.Value
+  Move: SetPosition | Geometry<-Keep.Geometry, Position<-New.Vector, Offset<-Small.Vector
+  Weld: MergeByDistance | Geometry<-Move.Geometry, Distance=.00001
+  Smooth: SetShadeSmooth | Geometry<-Weld.Geometry
+  Paint: SetMaterial | Geometry<-Smooth.Geometry, Material<-Group Input.Skin
+nodegroup Strew (geometry): in [Geometry, Ice:Object, Rod:Object] out [Geometry]
+  IceOb: ObjectInfo | Object<-Group Input.Ice
+  RodOb: ObjectInfo | Object<-Group Input.Rod, As Instance=True
+  Nor: InputNormal
+  Nz: SeparateXYZ | Vector<-Nor.Normal
+  Up: Compare(FLOAT GREATER_THAN) | A<-Nz.Z, B=.27
+  Has: InputNamedAttribute(FLOAT) | Name="cover"
+  Full: Compare(FLOAT GREATER_THAN) | A<-Has.Attribute, B=.97
+  Both: BooleanMath(AND) | Boolean[0]<-Up.Result, Boolean[1]<-Full.Result
+  Pts: DistributePointsOnFaces(POISSON) | Mesh<-IceOb.Geometry, Selection<-Both.Boolean, Distance Min=.0052, Density Max=120000, Seed=4
+  Any: RandomValue(FLOAT) | Min=0, Max=6.283
+  Turn: CombineXYZ | Z<-Any.Value
+  Spin: RotateRotation(LOCAL) | Rotation<-Pts.Rotation, Rotate By<-Turn.Vector
+  Dice: RandomValue(FLOAT)
+  Mixed: SortElements(POINT) | Geometry<-Pts.Points, Sort Weight<-Dice.Value
+  Num: InputIndex
+  Few: Compare(INT LESS_THAN) | A<-Num.Index, B=120
+  Put: InstanceOnPoints | Points<-Mixed.Geometry, Selection<-Few.Result, Instance<-RodOb.Geometry, Rotation<-Spin.Rotation
+  Lift: TranslateInstances | Instances<-Put.Instances, Translation=(0,0,.0004)
+
+# kitchen
+Room: room 3x3.2x2.6 at 0 -.3 -.9 plaster #c6bdab | cut cube .5x.9x1 at -1.55 .55 .75
+Window: cube .06x.9x1 at -1.56 .55 .75 #f1eee8 rough .4 | cut cube 1x.4x.45 at -1.56 .55±.22 .75±.245
+Tiles: cube 3x.02x1.5 at 0 1.29 .75 Wall
+Shelf: cube 1.3x.14x.022 at .2 1.21 .15 oak #b98a56 | bevel .002 seg 2
+Bracket x2: tube 0,-.06,-.004 0,.055,-.004 0,.06,-.09 step .8 0 0 at -.25 1.21 .139 r.005 #222 metal rough .5
+Bowl x3: lathe 0,0 .03,0 (.055,.012) .065,.045 step 0 0 .016 at -.22 1.2 on Shelf porcelain #e9e2d4 | shell .004 open top
+Jar: lathe 0,0 .042,0 (.045,.001) .045,.004 .045,.14 at .06 1.21 on Shelf glass 1.5 rough 0 | shell .003 open top
+  Beans: fill .1 #3a2012 rough .5
+Pot: cone r.036 .046 h.08 at .36 1.2 on Shelf terracotta | shell .005 open top
+  Herb: plant h.16 at 0 0 .01
+Counter: cube 3x1.9x.04 at 0 .35 -.02 Stone | bevel .004 seg 3
+
+# breakfast
+Napkin: napkin .2x.2 at 0 .005 on Counter rot 0 0 33 linen #c9bfae
+Plate: lathe 0,.0015 .045,.0015 .047,0 .05,0 .052,.002 (.069,.0035) .0885,.0118 (.09,.0132) .0888,.0145 (.069,.0062) .058,.0048 0,.0048 at 0 0 on Napkin porcelain #f6f4f0
+Donut: torus r.0275 .0168 at 0 0 on Plate Dough | mods Subdivision(levels 2), GeometryNodes(Uneven)
+  Icing: plane .01x.01 at 0 0 0 Pink | mods GeometryNodes(Glaze, Seed=0, Skin -> Pink)
+  Sprinkles: plane .01x.01 at 0 0 0 | mods GeometryNodes(Strew, Ice -> Icing, Rod -> Sprinkle)
+Sprinkle: cylinder x r.00075 h.0058 sides 16 at 0 0 -.3 Sugar | bevel .0007 seg 4 | hidden
+Saucer: lathe 0,.002 .03,.002 .032,0 .035,0 .037,.002 (.053,.0045) .0735,.0145 (.0748,.0158) .0737,.0168 (.053,.0078) .036,.006 0,.005 at -.13 .28 on Counter Glazed
+Cup: lathe 0,0 .021,0 (.0225,.0008) .023,.002 .024,.006 (.038,.018) .045,.05 at -.13 .28 on Saucer rot 0 0 -25 Glazed | shell .003 open top | bevel .0013 seg 3 top
+  Handle: tube .0425,0,.041 (.067,0,.03) .035,0,.015 r.0065x.0035 Glazed
+  Coffee: fill .0453 coffee
+Spoon: spoon .13 at -.126 .22 on Saucer rot 0 0 188 brass rough .2
+Loose: cylinder x r.00075 h.0058 sides 16 at -.063 -.008; .054 -.024; -.022 -.0465 on Plate rot 0 0 0..180 #d3203a/#1f86cf/#4aa53c rough .32 | bevel .0007 seg 4
+Crumbs: rock .004x.003x.0025 at .024 -.0455; .029 -.042; .018 -.0485; -.056 .006; -.052 -.02; .064 -.004; .058 .014 on Plate rot 0 0 0..360 scale .4..1.1 Crumb
+Dish: copy Plate at .13 .25 on Counter scale .8
+Second: copy Donut at .13 .25 on Dish rot 0 0 140
+  Chocolate: plane .01x.01 at 0 0 0 Choc | mods GeometryNodes(Glaze, Seed=5, Skin -> Choc)
+
+Cam: camera 70 at .03 -.545 .128 aim .005 0 .069 | dof .507 6.3

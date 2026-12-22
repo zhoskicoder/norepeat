@@ -114,6 +114,8 @@ pub struct Built {
     pub exposure: Option<f64>,
     /// How much lighter or darker the text wants it.
     pub exposure_by: f64,
+    /// How dark a picture is, and how large what it is about.
+    pub tone: String,
     /// What the picture doesn't show, or only in part.
     pub beyond: String,
     /// The light that was found to count as white, in kelvin, for `white auto`.
@@ -136,7 +138,9 @@ impl Shape {
 
 /// `x -1..1, y -0.5..0.5, z 0..1; closed, 1 piece, 2 holes`, and of a plant `; 46 leaves`.
 fn shape(s: &Value) -> Shape {
-    let n = |v: &Value| crate::fmt::num(v.as_f64().unwrap_or(0.0));
+    // Of a small thing also tenths of a millimeter.
+    let small = s["size"].as_array().into_iter().flatten().all(|v| v.as_f64().unwrap_or(1.0) < 0.1);
+    let n = |v: &Value| crate::fmt::num_prec(v.as_f64().unwrap_or(0.0), if small { 4 } else { 3 });
     let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     let names: Vec<String> = list(&s["names"]);
     let spans: Vec<String> =
@@ -241,6 +245,7 @@ pub fn run(blender: &Path, job: &Job<'_>) -> Res<Result<Built, Vec<Problem>>> {
         exposure: result["exposure"].as_f64(),
         exposure_by: result["exposure_by"].as_f64().unwrap_or(0.0),
         beyond: result["beyond"].as_str().unwrap_or_default().to_string(),
+        tone: result["tone"].as_str().unwrap_or_default().to_string(),
         white: result["white"].as_f64(),
     }))
 }

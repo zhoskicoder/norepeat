@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::fmt::{num, q, round6};
+use crate::fmt::{num, num_fine, q, round6};
 use crate::view::SRef;
 
 /// `bNodeSocket.flag` bits.
@@ -597,13 +597,13 @@ fn other_settings(n: SRef<'_>, idname: &str, done: &[&str], out: &mut Vec<String
                 Value::Array(_) => {
                     let Some(v) = at.floats(field) else { continue };
                     if !same_value(&serde_json::json!(v), default) {
-                        out.push(format!("{name}=({})", v.iter().map(|x| num(*x)).collect::<Vec<_>>().join(", ")));
+                        out.push(format!("{name}=({})", v.iter().map(|x| num_fine(*x)).collect::<Vec<_>>().join(", ")));
                     }
                 }
                 _ => {
                     let Some(v) = at.float(field).or_else(|| at.int(field).map(|v| v as f64)) else { continue };
                     if default.as_f64().is_some_and(|d| !close(v, d)) {
-                        out.push(format!("{name}={}", num(v)));
+                        out.push(format!("{name}={}", num_fine(v)));
                     }
                 }
             },
@@ -881,9 +881,9 @@ pub fn value_text(v: &Value) -> String {
             if f.len() == 4 && (f[3] - 1.0).abs() < 1e-6 {
                 f.pop();
             }
-            crate::fmt::vec3(&f)
+            format!("({})", f.iter().map(|&x| num_fine(x)).collect::<Vec<_>>().join(", "))
         }
-        Value::Number(n) => n.as_f64().map(num).unwrap_or_else(|| n.to_string()),
+        Value::Number(n) => n.as_f64().map(num_fine).unwrap_or_else(|| n.to_string()),
         other => crate::props::short(other),
     }
 }

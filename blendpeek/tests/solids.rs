@@ -181,6 +181,15 @@ fn steps_make_what_they_say() {
             ),
             ("E: cube .5x1x1 at 12.5 0 .5 | mirror x 12", "x 11.25..12.75, y -0.5..0.5, z 0..1; closed, 2 pieces"),
             ("F: cube 1x1x1 at 15 0 .5 | hole r.1 depth .3", "x 14.5..15.5, y -0.5..0.5, z 0..1; closed, 1 piece"),
+            // Turned and moved after a step, it is mirrored where it stands by then.
+            (
+                "I: cube 1x1x.1 at 24 0 0 | add cube .1x1x.1 at 0 0 .05 | rot 90 0 0 | move 0 -1 .5 | mirror y",
+                "x 23.5..24.5, y -1.1..1.1, z 0..1; closed, 2 pieces",
+            ),
+            (
+                "J: cube 1x1x1 at 27 1 .5 | cut cube .2x2x.2 at 0 0 .5 | mirror y | move 0 0 1",
+                "x 26.5..27.5, y -1.5..1.5, z 1..2; closed, 2 pieces, 2 holes through",
+            ),
             (
                 "G: cube 1x1x1 at 18 0 .5 | bevel .1 seg 3 vertical",
                 "x 17.5..18.5, y -0.5..0.5, z 0..1; closed, 1 piece",
@@ -427,7 +436,10 @@ fn round_ends_leave_the_opening_free() {
 fn thin_walls_follow_an_outline_of_any_scale() {
     let cup = "lathe 0,0 .032,0 (.0268,.0109) .0418,.0219 .0404,.0328 .0475,.0437";
     let lines = [
-        (format!("A: {cup} | shell .0022 open top"), "x -0.047..0.047, y -0.047..0.047, z 0..0.044; closed, 1 piece"),
+        (
+            format!("A: {cup} | shell .0022 open top"),
+            "x -0.0475..0.0475, y -0.0475..0.0475, z 0..0.0437; closed, 1 piece",
+        ),
         (
             format!("B: {cup} at 1 0 0 scale 2 | shell .0022 open top floor .01"),
             "x 0.905..1.095, y -0.095..0.095, z 0..0.087; closed, 1 piece",
