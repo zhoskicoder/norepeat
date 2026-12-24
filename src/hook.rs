@@ -17,8 +17,10 @@ const SHELL_MAX: usize = 30_000;
 const OTHER_MAX: usize = 40_000;
 /// Files of conversations that were quiet for this long are deleted.
 const KEEP: Duration = Duration::from_secs(3 * 24 * 3600);
-/// The person is told once each time the chat has grown by this many tokens.
+/// The person is told once each time the chat has grown by this many tokens. Codex's models
+/// have a smaller window, and it compacts by itself at about 245K.
 const LONG_STEP: u64 = 200_000;
+const LONG_STEP_CODEX: u64 = 100_000;
 /// How much of the end of a session log is read to find the chat's size.
 const LOG_TAIL: u64 = 4 << 20;
 
@@ -398,14 +400,25 @@ fn clean_up(dir: &Path) {
 }
 
 /// Tokens the chat's last turn sent, from the end of its log.
-pub fn chat_size(log: &Path) -> Option<u64> {
+pub fn chat_size(log: &Path, host: Host) -> Option<u64> {
     let mut f = File::open(log).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL))).ok()?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).ok()?;
+    let has = |line: &[u8], word: &[u8]| line.windows(word.len()).any(|w| w == word);
     bytes.rsplit(|b| *b == b'\n').find_map(|line| {
-        if !line.windows(7).any(|w| w == b"\"usage\"") {
+        if host == Host::Codex {
+            // Older versions only write the second kind.
+            if !has(line, b"\"token_usage_record\"") && !has(line, b"\"token_count\"") {
+                return None;
+            }
+            let v: Value = serde_json::from_slice(line).ok()?;
+            let p = &v["payload"];
+            let n = |u: &Value| u["input_tokens"].as_u64().filter(|n| *n > 0);
+            return n(&p["usage"]).or_else(|| n(&p["info"]["last_token_usage"]));
+        }
+        if !has(line, b"\"usage\"") {
             return None;
         }
         let v: Value = serde_json::from_slice(line).ok()?;
@@ -467,13 +480,17 @@ fn blender_tip(host: Host) -> String {
 }
 
 /// The short rules on spending fewer tokens: the text of the `lean` skill, so that there is one
-/// place to read and change them. A helper agent's last message is for another agent.
-fn rules(helper: bool) -> Option<String> {
+/// place to read and change them. Codex has its own, because its models run commands from
+/// scripts. A helper agent's last message is for another agent.
+fn rules(host: Host, helper: bool) -> Option<String> {
     let off = |v: std::ffi::OsString| v == "off" || v == "0";
     if std::env::var_os("NOREPEAT_RULES").is_some_and(off) {
         return None;
     }
-    let text = body(include_str!("../skills/lean/SKILL.md"));
+    let text = body(match host {
+        Host::Claude => include_str!("../skills/lean/SKILL.md"),
+        Host::Codex => include_str!("../codex/skills/lean/SKILL.md"),
+    });
     Some(match helper {
         true => format!("{text}\n{HELPER_RULE}"),
         false => text,
@@ -492,10 +509,14 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         let quiet = std::env::var_os("NOREPEAT_QUIET").is_some_and(|v| !v.is_empty() && v != "0");
         let size = event["transcript_path"]
             .as_str()
-            .filter(|_| host == Host::Claude && !quiet)
-            .and_then(|p| chat_size(Path::new(p)))
+            .filter(|_| !quiet)
+            .and_then(|p| chat_size(Path::new(p), host))
             .unwrap_or(0);
-        let step = size / LONG_STEP;
+        let step = size
+            / match host {
+                Host::Claude => LONG_STEP,
+                Host::Codex => LONG_STEP_CODEX,
+            };
         if !blender && step == 0 {
             return None;
         }
@@ -510,9 +531,13 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         }
         if long {
             out["systemMessage"] = format!(
-                "norepeat: this chat is now about {}K tokens long, and every message sends all of it again. \
-                 /compact, or a new chat, makes each message cheaper. (NOREPEAT_QUIET=1 turns this note off.)",
-                size / 1000
+                "norepeat: this chat is now about {}K tokens long, and every {} sends all of it again. \
+                 /compact, or a new chat, makes each one cheaper. (NOREPEAT_QUIET=1 turns this note off.)",
+                size / 1000,
+                match host {
+                    Host::Claude => "message",
+                    Host::Codex => "message and every command",
+                }
             )
             .into();
         }
@@ -522,7 +547,9 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         |text: String| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } });
     if name == "SubagentStart" {
         // A fork has the whole chat, and with it the rules.
-        return rules(true).filter(|_| event["agent_type"] != "fork").map(tell);
+        return rules(host, true)
+            .filter(|_| event["agent_type"] != "fork")
+            .map(tell);
     }
     if name != "PostToolUse" {
         // After compacting or clearing, Claude no longer has the old output. A resumed
@@ -534,9 +561,10 @@ pub fn run(event: &mut Value, dir: &Path, host: Host) -> Option<Value> {
         if !start || event["source"] != "resume" {
             let _ = fs::remove_file(&path);
         }
-        // What the rules save was only measured with Claude. In Codex they are a skill to ask for.
-        let text = rules(false).filter(|_| start && host == Host::Claude)?;
-        return with_state(dir, &path, |seen| seen.once("rules"))?.then(|| tell(text));
+        let text = rules(host, false).filter(|_| start)?;
+        let first = with_state(dir, &path, |seen| seen.once("rules"))?;
+        // A copy of a chat has the rules in it, like the chat.
+        return (first && event["source"] != "fork").then(|| tell(text));
     }
     let tool = event["tool_name"].as_str()?.to_string();
     let input = event["tool_input"].take();

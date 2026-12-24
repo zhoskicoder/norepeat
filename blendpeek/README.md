@@ -6,7 +6,7 @@ This is the Blender part of [norepeat](../README.md), a plugin that saves tokens
 
 `blendpeek` is a small command-line tool that prints a compact, plain-text summary of a `.blend` file: scenes, the collection tree, objects with their modifiers and materials, node graphs, images, linked libraries, animation and missing files. The output is sized for an AI coding agent's context window. People can use it too, in code review or in `git diff`. Reading needs no Blender.
 
-It also works the other way: [`blendpeek build`](#build) turns a few lines of text into a `.blend` or `.glb`, and [`blendpeek edit`](#edit) changes a file that is there. Both use an installed Blender. Claude built six photo-realistic scenes this way with [44% fewer tokens written and for 37% less](#how-much-it-saves) than with Python scripts.
+It also works the other way: [`blendpeek build`](#build) turns a few lines of text into a `.blend` or `.glb`, and [`blendpeek edit`](#edit) changes a file that is there. Both use an installed Blender. Claude built six photo-realistic scenes this way with [44% fewer tokens written and for 37% less](#how-much-it-saves) than with Python scripts, and Codex with 44% fewer and for 24% less.
 
 ```text
 $ blendpeek scene.blend
@@ -70,7 +70,7 @@ blendpeek answers the common questions (what's in this file, what changed, what'
 
 With Claude Code or Codex, [install norepeat](../README.md#install) and it is there.
 
-Alone, on 64-bit Windows: download [`bin/blendpeek.exe`](../bin/blendpeek.exe), one file that needs nothing else. On macOS and Linux, or to build it yourself, with [Rust](https://rustup.rs) 1.89 or newer:
+Alone: download the programs for your system from the [latest release](https://github.com/zhoskicoder/norepeat/releases/latest). blendpeek is one file that needs nothing else. macOS stops programs that a browser downloaded, until you run `xattr -d com.apple.quarantine blendpeek`. Or build it yourself, with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/zhoskicoder/norepeat blendpeek
@@ -348,7 +348,35 @@ What to know about these numbers:
 - After this round 0.8.0 got slightly rougher ice and two corrections, which the changelog names (a mirrored part, and nodes of a ready-made material).
 - 0.7.0 was measured on the first three of these scenes, with Claude Opus 5.5: 64% fewer tokens written and 45% less cost. On the same three it is now 53% fewer and 48% less, with Claude Opus 5.6.
 
-The scenes are in `examples` as Claude left them: 36 lines for [the whisky](examples/whisky.txt), 42 for [the living room](examples/living-room.txt), 51 for [the chess](examples/chess.txt), 91 for [the camera](examples/camera.txt), 82 for [the cabin](examples/cabin.txt) and 150 for [the donut](examples/donut.txt), with [the prompts](examples/prompts.md). To build one yourself:
+### In Codex
+
+![The same six scenes, each built by Codex once with a Python script and once with blendpeek](docs/codex.jpg)
+
+The same six descriptions, given to GPT-6.3-Astra at medium effort in Codex 0.180. Each scene was a new chat, once without norepeat (left) and once with it (blendpeek 0.9.0, right).
+
+| | | tokens written | tokens read | cost |
+|---|---|---|---|---|
+| Whisky | Python | 5,398 | 287,347 | $0.43 |
+| | blendpeek | 2,510 | 201,790 | $0.33 |
+| Living room | Python | 7,321 | 287,121 | $0.51 |
+| | blendpeek | 2,850 | 240,781 | $0.35 |
+| Chess | Python | 7,802 | 275,071 | $0.53 |
+| | blendpeek | 4,142 | 199,136 | $0.39 |
+| Camera | Python | 8,418 | 257,405 | $0.55 |
+| | blendpeek | 6,134 | 205,122 | $0.49 |
+| Cabin at dusk | Python | 8,266 | 367,466 | $0.59 |
+| | blendpeek | 4,300 | 175,018 | $0.39 |
+| Donut | Python | 6,757 | 315,880 | $0.53 |
+| | blendpeek | 4,631 | 250,494 | $0.44 |
+| All six | | **44% fewer** | 29% fewer | **24% less** |
+
+**Are the pictures as good?** Here, yes. Three AI judges saw the six pairs in mixed order and without names, as above. Each side won 9 of the 18 comparisons, and for realism they gave Python's pictures 7.1 of 10 points on average and blendpeek's 7.0. All three agreed on every scene: blendpeek's chess, living room and cabin, and Python's whisky, camera and donut. What they missed in blendpeek's: a table without bright gaps between its boards, wood grain that isn't smeared, and icing that doesn't end in even teeth.
+
+It is one run for each picture. blendpeek needed 57 tool calls and Python 90, but it took 32 minutes in total and Python 29, because of the cabin: 14 minutes instead of 6.
+
+### The scenes
+
+They are in `examples` as Claude left them: 36 lines for [the whisky](examples/whisky.txt), 42 for [the living room](examples/living-room.txt), 51 for [the chess](examples/chess.txt), 91 for [the camera](examples/camera.txt), 82 for [the cabin](examples/cabin.txt) and 150 for [the donut](examples/donut.txt), with [the prompts](examples/prompts.md). To build one yourself:
 
 ```sh
 blendpeek build examples/whisky.txt -o whisky.blend --render whisky.png

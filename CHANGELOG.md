@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.9.0
+
+norepeat now saves tokens in Codex too, and needs no Rust on macOS and Linux.
+
+Codex:
+
+- Every chat starts with short rules that are written for the way Codex works: one script can do many steps, and what it prints stays in the chat. In seven small programming jobs with GPT-6.3-Astra, four runs each, Codex wrote 14% fewer tokens and cost 14% less. Until now the rules came only with `$lean`, and 0.8.0 saved nothing in the same test, because Codex's current models run commands from a script whose results a plugin can't shorten.
+- The page on blendpeek says how to print it whole and how to wait for Blender inside the script. Codex saw only a fifth of the page for photos before, and came back again and again while a picture was being made.
+- The note about a long chat comes after each 100K tokens, and works for Codex's chats at all.
+- `norepeat scan --codex` shows what the chats cost at OpenAI's API prices: what weighs most, the share of helper agents, and what lost caches cost.
+- Six photo-realistic Blender scenes, one run on each side: 44% fewer tokens written and 24% less cost than with Python scripts. Three AI judges preferred each side in 9 of 18 comparisons.
+
+The report, for both:
+
+- It replays your chats at other compacting sizes and says if one of them would have cost over 5% less, with the setting for it. The size it named before was worked out from averages and could be wrong. For one person's Codex chats, compacted at 245K tokens on average, it finds 110K about 27% cheaper; for the same person's Claude Code chats, no size that is worth changing.
+- Helper agents are counted apart from chats. For Claude Code, the report called each of them a chat.
+- `norepeat scan --short` prints only the main numbers, without any names, to paste somewhere. `norepeat scan --help` lists the options, and a misspelled one is an error.
+- What a smaller start would have saved is worked out from all the logs it needs. The report stopped reading after four seconds before, and on a slow computer the number could be much too low.
+
+blendpeek:
+
+- The first picture is there in seconds. With an NVIDIA card, Blender's OptiX compiled for three minutes before the first picture with worn edges, and inside Codex's sandbox before every picture, which made some scenes take a quarter of an hour. Now blendpeek uses CUDA, which starts at once, unless OptiX is compiled already.
+- `±` can also be written as `?` before a number. Windows PowerShell turns it into that on the way to a program, and the text was refused.
+
+Installing:
+
+- The programs for macOS (Apple silicon and Intel) and Linux (x64 and ARM) come with the plugin. GitHub builds all of them from this source, those for Windows too, and runs them once before they are added.
+- The programs for Windows no longer need Microsoft's Visual C++ runtime.
+- On a system without a program for it, the plugin does nothing, instead of failing at every call.
+- Every version is also a [release](https://github.com/zhoskicoder/norepeat/releases) with single files, so that anyone can see the report on their own chats with one command and without installing anything.
+
 ## 0.8.0
 
 Pictures from blendpeek look more like photos, and an agent gets there by itself.

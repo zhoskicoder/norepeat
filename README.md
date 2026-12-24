@@ -2,12 +2,36 @@
 
 A plugin for Claude Code and Codex that saves tokens. It works by itself in every chat, builds Blender scenes from short text instead of Python scripts, and shows where your tokens really go. Written in Rust, with a small JavaScript module for the start of a chat. It runs on your computer and sends nothing anywhere.
 
-Measured at API prices, against the same Claude without it ([how](#how-much-it-saves)):
+Measured at API prices, against the same program without it ([how](#how-much-it-saves)):
 
 | | tokens written | cost |
 |---|---|---|
-| seven small programming jobs | 25% fewer | **55% less** |
-| six photo-realistic Blender scenes | 44% fewer | **37% less** |
+| Claude Code, seven small programming jobs | 25% fewer | **55% less** |
+| Claude Code, six photo-realistic Blender scenes | 44% fewer | **37% less** |
+| Codex, seven small programming jobs | 14% fewer | **14% less** |
+| Codex, six photo-realistic Blender scenes | 44% fewer | **24% less** |
+
+**Install in Claude Code.** Type these in a chat, then start a new one:
+
+```text
+/plugin marketplace add zhoskicoder/norepeat
+/plugin install norepeat@norepeat
+```
+
+**Install in Codex.** Type these in a terminal, start a new chat, and [approve the hooks](#codex) once:
+
+```sh
+codex plugin marketplace add zhoskicoder/norepeat
+codex plugin add norepeat@norepeat
+```
+
+It is ready to use on Windows, macOS and Linux ([more](#install)). Only curious where your tokens went? [See your report](#see-your-report-first) without installing anything.
+
+![Twelve renders of six scenes: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut, each built by Claude once with a Python script and once with blendpeek](blendpeek/docs/comparison.jpg)
+
+In each pair Claude wrote a Python script on the left, and a few lines of text for blendpeek, the Blender part of norepeat, on the right.
+
+## What it does
 
 In Claude Code it does six things, and you don't have to do anything for the first four:
 
@@ -15,10 +39,10 @@ In Claude Code it does six things, and you don't have to do anything for the fir
 2. **Gives Claude short rules against waste.** Read everything at once, edit at once, check once, write little. They are 130 words, and they are also a skill, `/norepeat:lean`.
 3. **Makes large command output smaller.** Claude gets the start, the end, the lines that look like errors or warnings, and a few examples of lines that look alike. The whole output is kept in a file that Claude can read from.
 4. **Stops repeats.** When a tool returns something Claude already has in the chat, Claude gets one line that points to it. If a file changed, Claude gets only the changed part. After compacting, old skills come back as their beginning and not whole.
-5. **Finds waste.** `/norepeat:waste` reads your past chats and shows what they cost in dollars at API prices, what took the most, how often a whole chat was sent again because its cache was gone, and the size at which compacting would cost you least.
+5. **Finds waste.** `/norepeat:waste` reads your past chats and shows what they cost in dollars at API prices, what took the most, how often a whole chat was sent again because its cache was gone, and whether compacting at another size would have cost you much less.
 6. **Builds Blender scenes from short text.** When you mention Blender, Claude gets one page on [blendpeek](blendpeek/README.md), the second program in this plugin. It then writes one line per part instead of a Python script, changes scenes the same way, and reads `.blend` files as short text. See [Blender](#blender).
 
-In Codex it does 3 to 6. See [Codex](#codex).
+In Codex it does 2, 5 and 6. Codex's current models run commands in a way that a plugin can't shorten, so there is little left of 3 and 4. See [Codex](#codex).
 
 ## What it looks like
 
@@ -55,16 +79,12 @@ limit, or Grep, on that file.]
 
 ## Blender
 
-Ask for what you want, for example "make a glass of whisky in Blender". Claude writes the scene as text, and blendpeek has Blender build it in the background. These lines are the whisky and the ice cube in the picture below:
+Ask for what you want, for example "make a glass of whisky in Blender". Claude writes the scene as text, and blendpeek has Blender build it in the background. These lines are the whisky and the ice cube in the picture above:
 
 ```text
 Whisky: fill .035 whisky
 Ice: ice .045 at 0 0 .043 rot 14 -9 28
 ```
-
-![Twelve renders of six scenes: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut, each built by Claude once with a Python script and once with blendpeek](blendpeek/docs/comparison.jpg)
-
-In each pair Claude wrote Python on the left and used blendpeek on the right: 44% fewer tokens written for all six, and 37% cheaper.
 
 The whole whisky scene is [36 lines](blendpeek/examples/whisky.txt), the living room is [42](blendpeek/examples/living-room.txt), and the chess is [51](blendpeek/examples/chess.txt). Claude changes a scene with a few more lines. What the text has no words for, such as a rig or a simulation, goes through `blendpeek run`, which takes Python and answers just as briefly. Mistakes come back with their line numbers before anything is written, and the answer to a small build lists the finished sizes, so a part can be checked without a picture.
 
@@ -90,13 +110,23 @@ It depends on what you have installed and what you do, so run the report on your
 
 The cost is at API prices, as if each chat were the first in an hour, so that its start is not in the cache yet. Here the starts were partly cached by the chats before. In the first two rounds, which ran side by side, the bill would really have been $2.41 and not $3.40, which is 29% less. Most of the saving is the smaller start. In a separate run of six of the jobs, the rules took 17% off what was left.
 
-**Past chats.** The report replays the plugin over old logs. For one heavy user (about 24,700 turns, 7.7 billion input tokens, $3,691 at API prices), what norepeat does by itself would have saved about **8.5% of the cost**: 6.9% from the smaller start, 1.0% from old skills after compacting, 0.5% from large command output and 0.2% from repeats. This is an estimate, and the rules are not in it. It is less than in the jobs above because these chats were long: the longer a chat, the smaller the share of its start. Version 0.4 only had the last two.
+**The same jobs in Codex.** GPT-6.3-Astra at medium effort in Codex 0.180, four runs of each job on each side, also checked automatically:
+
+| | tokens written | turns | cost |
+|---|---|---|---|
+| nothing installed | 17,689 | 43 | $1.36 |
+| norepeat | 15,206 (**14% fewer**) | 39 | $1.17 (**14% less**) |
+
+These are sums over the seven jobs, each one the average of its four runs. All of it comes from the rules, because in Codex a plugin can't make the start of a chat smaller. Most of it came from the web page, the small program and the new feature, and hardly any from fixing a bug, refactoring or explaining code. The same rules without the rest of the plugin did better before, 25% on both, so runs differ more than one would like. Version 0.8.0 saved nothing here.
+
+**Past chats.** The report replays the plugin over old logs. For one heavy user (five weeks, 127 chats and their 273 helper agents, about 27,800 turns, 8.5 billion input tokens, $5,128 at API prices), what norepeat does by itself would have saved about **6.8% of the cost**: 5.4% from the smaller start, 0.8% from old skills after compacting, 0.4% from large command output and 0.1% from repeats. This is an estimate, and the rules are not in it. It is less than in the jobs above because these chats were long: the longer a chat, the smaller the share of its start. Version 0.4 only had the last two.
 
 What else that report showed, which only you can change:
 
-- **Long chats.** 87% of all input came from turns with more than 200K tokens in the chat. A new chat for a new task removes that. Compacting earlier doesn't always help: there, about 409K was the cheapest size to compact at, close to what Claude Code did by itself.
-- **Lost caches.** 8.5% of the cost was sending a whole chat again because its cache was gone, most of it after a break of more than an hour or a change of model in a running chat.
-- **Codex.** In chats from the Codex desktop app (about 2,100 turns), 1.6% of all input was repeated output, and there the plugin can't remove it.
+- **Long chats.** 87% of all input came from turns with more than 200K tokens in the chat. A new chat for a new task removes that. Compacting earlier doesn't always help: for these chats no other size would have cost even 5% less.
+- **Reading, not writing.** Only 25% of the cost was what Claude wrote. 39% was reading the chat again on every turn, and 37% was putting text into the cache: what is new, and all of it when the cache was lost.
+- **Lost caches.** 6.7% of the cost was sending a whole chat again because its cache was gone, most of it after a break of more than an hour or a change of model in a running chat.
+- **Codex.** The same person's chats in the Codex desktop app (about 12,100 turns) are another matter. They were compacted at 245K tokens on average, and reading the chat again was 64% of the cost. At 110K the same work would have cost about 27% less, by the report's estimate. Repeated output was 0.9% of the input.
 
 **Blender.** Six scenes, as photo-realistic as possible: a glass of whisky, a living room, a game of chess, an old camera, a cabin at dusk and a donut. Claude Opus 5.6 built each of them once with a Python script and once with blendpeek, from the same description. Each time a fresh helper agent did it, at the same effort (the highest):
 
@@ -106,6 +136,15 @@ What else that report showed, which only you can change:
 | blendpeek | 419,938 (**44% fewer**) | 12,601,772 (5% fewer) | $16.63 (**37% less**) |
 
 Are the pictures as good? Close, but not quite. Three AI judges saw the pairs without knowing which was which, and preferred Python's picture in 16 of 18 comparisons, though they called 13 of the 18 close or nearly equal. Only the whisky went to blendpeek, 2 to 1. blendpeek was improved on these scenes first, so expect less on yours. [All runs and what to know about them](blendpeek/README.md#how-much-it-saves)
+
+**Blender in Codex.** The same six descriptions, given to GPT-6.3-Astra at medium effort in Codex 0.180, one run on each side:
+
+| | tokens written | tokens read | cost | tool calls |
+|---|---|---|---|---|
+| Python | 43,962 | 1,790,290 | $3.15 | 90 |
+| blendpeek | 24,567 (**44% fewer**) | 1,272,341 (29% fewer) | $2.39 (**24% less**) | 57 |
+
+It took 32 minutes instead of 29, because of the cabin. Three AI judges, who didn't know which picture was whose, chose each side in 9 of 18 comparisons. [The scenes one by one](blendpeek/README.md#in-codex)
 
 ## Compared with token-optimizer-mcp
 
@@ -128,9 +167,39 @@ So in a new folder norepeat costs less than half as much. At its best, token-opt
 
 Its authors measured 29% lower cost on larger tasks from SWE-bench. Those were not run here, with either tool.
 
+## See your report first
+
+One file, one command, nothing installed. It reads the logs that Claude Code keeps on your computer, and sends nothing anywhere.
+
+Windows, in PowerShell:
+
+```powershell
+irm https://github.com/zhoskicoder/norepeat/releases/latest/download/norepeat-windows-x64.exe -OutFile norepeat.exe; .\norepeat.exe scan
+```
+
+A Mac with Apple silicon (for others, put `macos-x64`, `linux-x64` or `linux-arm64` in the address):
+
+```sh
+curl -sL https://github.com/zhoskicoder/norepeat/releases/latest/download/norepeat-macos-arm64.tar.gz | tar xz && ./norepeat scan
+```
+
+Add `--codex` for your Codex chats. Add `--short` for a few lines without names of files, commands or connectors, to paste somewhere:
+
+```text
+127 Claude Code chats and 273 helper agents, 27801 turns, 8.5B tokens read, 53.9M written
+$5128 at the API's list prices:
+   39%  reading the chat again on every turn
+   37%  putting text into the cache
+   25%  what Claude wrote
+6.7% went to sending whole chats again because their cache was gone
+87% of what was read came from turns with more than 200K tokens in the chat
+the newest chat started with 101K tokens
+counted with norepeat: github.com/zhoskicoder/norepeat
+```
+
 ## Install
 
-For Codex, see [Codex](#codex). Run these in Claude Code:
+In Claude Code (for Codex, see [Codex](#codex)):
 
 ```text
 /plugin marketplace add zhoskicoder/norepeat
@@ -139,9 +208,7 @@ For Codex, see [Codex](#codex). Run these in Claude Code:
 
 Start a new chat afterwards. To try it without installing: `claude --plugin-dir path/to/norepeat`.
 
-**Windows** (64-bit): ready to use, the two programs are in `bin/`.
-
-**macOS and Linux:** build them once with [Rust](https://rustup.rs) 1.89 or newer, in the repository folder:
+The programs for **Windows** (x64), **macOS** (Apple silicon and Intel) and **Linux** (x64 and ARM) are in `bin/`. GitHub builds them there from this source, [in the open](.github/workflows/programs.yml). For anything else, build them once with [Rust](https://rustup.rs) 1.89 or newer, in the repository folder:
 
 ```sh
 cargo build --release
@@ -160,13 +227,14 @@ Everything that saves by itself needs nothing from you. For the rest:
 | `/norepeat:lean` | gives Claude the short rules again, for example in a chat that is drifting |
 | `norepeat scan` | the report itself. `--top 20` lists more single results, `--top 0` none |
 | `norepeat scan --codex` | the same report for Codex chats |
+| `norepeat scan --short` | only the main numbers, without any names, to paste somewhere |
 | `norepeat start --show` | what your chats no longer start with, and why |
 | `norepeat saved` | what was left out of tool results since you installed the plugin |
 | `blendpeek FILE.blend` | what is in a Blender file. [All commands](blendpeek/README.md#commands) |
 | `NOREPEAT_OFF=1` | environment variable that switches everything off |
 | `NOREPEAT_START=off` | leaves the start of a chat as it is |
 | `NOREPEAT_KEEP=name,name` | tools, connectors (with all their tools) or skills that always stay in front, for example `NOREPEAT_KEEP=WebSearch,pdf,Blender` |
-| `NOREPEAT_RULES=off` | doesn't give Claude the short rules |
+| `NOREPEAT_RULES=off` | doesn't give the short rules |
 | `NOREPEAT_SHRINK=off` | leaves large command output whole. It can also change the limits, for example `lines=200,chars=15000,head=60,tail=60,trouble=40`. `norepeat scan` uses the same limits, so you can try them on your past chats first |
 | `NOREPEAT_QUIET=1` | no note about long chats |
 
@@ -183,21 +251,24 @@ codex plugin marketplace add zhoskicoder/norepeat
 codex plugin add norepeat@norepeat
 ```
 
-Codex doesn't run a plugin's hooks until you have looked at them. Approve the five norepeat hooks once: type `/hooks` in the terminal version, or open **Settings > Hooks** in the desktop app. Codex asks again after each update of the plugin. On macOS and Linux, build the two programs first, as described under [Install](#install).
+Codex doesn't run a plugin's hooks until you have looked at them. Approve the five norepeat hooks once: type `/hooks` in the terminal version, or open **Settings > Hooks** in the desktop app. Codex asks again after each update of the plugin.
 
-What is different in Codex:
+What it does there:
 
-- **The start of a chat stays as it is.** A plugin can't change it there without editing your Codex settings. The short rules are only given when you ask for them with `$lean`, because what they save was measured with Claude only.
-- **Repeats are stopped, and large output is made smaller, only where Codex runs a command itself.** That is the default in the terminal version. The desktop app runs its commands from inside a script tool. A hook's text reaches the model there, but the script still gets the original result, so there is nothing a plugin can shorten. norepeat leaves those calls alone, and the report shows how much repeated output there was.
-- **What is covered.** Shell commands and connector (MCP) tools that return plain text. What Codex wrote with `apply_patch` counts as seen.
-- **How a result is shortened.** Codex doesn't let a hook change a result, only put its own message in the result's place. norepeat uses that, so Codex's list of hooks shows it as having stopped the result. The work goes on as usual.
-- **No exit code.** A shortened shell result doesn't show the command's exit code or timing. A result with nothing to leave out is untouched and shows both.
+- **Rules.** Every chat starts with [short rules](codex/skills/lean/SKILL.md) that are written for Codex: let one script do many steps, print only what the task needs, write little text and little code. Helper agents get them with the chat they come from. `$lean` gives them again.
 - **Blender.** Codex gets the same page on blendpeek when you mention Blender, with the full path of the program, because Codex doesn't put a plugin's programs on the path. The skill is `$blender`.
-- **The report.** `norepeat scan --codex` reads Codex's chats in `~/.codex/sessions`, and the `$waste` skill has Codex run it and explain it. Helper agents have chats of their own there, and are counted.
+- **The report.** `$waste` has Codex run `norepeat scan --codex` and explain it. It reads the chats in `~/.codex/sessions`, those of helper agents too, and shows what they cost at OpenAI's API prices, what took the most, and at which size compacting would have cost much less. That size is one line in Codex's settings, which the report names. A plugin can't set it for you.
+- **Long chats.** When a chat has grown by another 100K tokens, you get a note. Codex doesn't see it, so it costs nothing.
+
+What is different from Claude Code:
+
+- **The start of a chat stays as it is.** A plugin can't change it without editing your Codex settings.
+- **Output stays as it is where a script runs the commands,** and Codex's current models work only like that. A hook's answer reaches the model there, but the script still gets the original result, so there is nothing a plugin could shorten. That is why the rules ask Codex to print less in the first place. Where Codex runs a command by itself, as with older models, repeats become a pointer and large output is made smaller, as described above.
+- **How such a result is shortened.** Codex doesn't let a hook change a result, only put its own message in the result's place. Codex's list of hooks shows that as having stopped the result, but the work goes on as usual. The message doesn't show the command's exit code or timing.
 
 To run `norepeat saved` yourself, use the copy in the plugin's `bin` folder under `~/.codex/plugins/cache/norepeat`. Remove the plugin with `codex plugin remove norepeat@norepeat`.
 
-This was checked with Codex 0.178 on Windows: it installs the plugin, lists the skill and finds the five hooks, and the hook command runs through both PowerShell and cmd. The answers the program gives follow Codex's published format and source. The report was run on 27 chats from the desktop app, and its totals match a separate count. The automatic part has not been tried in a live Codex chat yet.
+This was tested with Codex 0.180 on Windows, in more than 30 live chats run from the terminal, with these hooks. The two install commands were tried with Codex 0.180 from a local copy of this repository. It has not been tried inside the desktop app's own window.
 
 ## How it stays safe
 
@@ -223,7 +294,7 @@ Claude Code also runs `norepeat hook` after each tool call (a `PostToolUse` hook
 
 The note about a long chat comes from the `UserPromptSubmit` hook. It reads the size of the last turn from the end of the chat's log and returns a `systemMessage`, which Claude Code shows to you and not to Claude, so it costs no tokens.
 
-Codex runs `norepeat hook --codex` the same way. It has no field for a changed result, so the shorter text is returned as the hook's message with `continue: false`, which Codex shows the model in place of the result. Calls made from Codex's script tool have ids that start with `exec-`, and for those the program does nothing.
+Codex runs `norepeat hook --codex` the same way, and its rules come from [`codex/skills/lean/SKILL.md`](codex/skills/lean/SKILL.md) when a chat starts. Codex has no field for a changed result, so the shorter text is returned as the hook's message with `continue: false`, which Codex shows the model in place of the result. Calls made from Codex's script tool have ids that start with `exec-`, and for those the program does nothing.
 
 ## Limitations
 
@@ -232,8 +303,9 @@ Codex runs `norepeat hook --codex` the same way. It has no field for a changed r
 - For a skill listed by name only, Claude has to judge by the name whether it fits. Name it, start it with `/`, or use `NOREPEAT_KEEP`.
 - A line of large output that matters but has none of the trouble words can be left out, and Claude has to read it from the file. How often that happens has not been measured.
 - The jobs and scenes above are few, and were run in one setup. They show a direction, not what you will save.
+- On macOS and Linux, GitHub's machines run the tests and start both programs. Nobody has used it in a real chat there yet, as far as we know. [Tell us](https://github.com/zhoskicoder/norepeat/issues) how it goes.
 - It was tested in live chats run from the terminal, with the version of Claude Code that the desktop app uses too, but not inside the app itself. The report counts chats of both.
-- The plugin's own cost is the rules, about 170 tokens in each chat, the page on blendpeek, about 2,000 tokens in a chat where Blender comes up, and 10 to 20 milliseconds per tool call.
+- The plugin's own cost is the rules, about 170 tokens in each chat (240 in Codex), the page on blendpeek, about 2,000 tokens in a chat where Blender comes up, and 10 to 20 milliseconds per tool call.
 - The report reads Claude Code's and Codex's log files, whose formats aren't documented and may change. Its prices are those of December 2026.
 
 ## Similar tools

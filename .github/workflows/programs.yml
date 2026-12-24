@@ -1,0 +1,91 @@
+name: Programs
+
+# Builds both programs for every system, tries them, puts them into bin/, so that nobody needs Rust
+# to install the plugin, and makes a release with them. It runs when the version is raised, or by
+# hand from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    strategy:
+      matrix:
+        include:
+          - { system: windows-x64, runner: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { system: macos-arm64, runner: macos-latest, target: aarch64-apple-darwin }
+          - { system: macos-x64, runner: macos-latest, target: x86_64-apple-darwin, as: arch -x86_64 }
+          - { system: linux-x64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Windows starts the .exe files in bin itself, the others what the scripts there pick.
+      TO: ${{ matrix.exe && 'bin' || format('bin/{0}', matrix.system) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - run: mkdir -p $TO && cp target/${{ matrix.target }}/release/{norepeat,blendpeek}${{ matrix.exe }} $TO/
+      # Through the scripts in bin, the way the plugin starts them.
+      - name: Try them
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          run() { ${{ matrix.as }} /bin/sh "$@"; }
+          run bin/norepeat --version | grep "^norepeat $version"
+          run bin/blendpeek --version | grep "^blendpeek $version"
+          run bin/blendpeek blendpeek/fixtures/scene.blend | grep "contains: 2 scenes"
+          export NOREPEAT_DATA="$PWD/target/data"
+          echo '{"session_id":"s","hook_event_name":"SessionStart","source":"startup"}' |
+            run bin/norepeat hook | grep "Spend fewer tokens"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: ${{ env.TO }}/*${{ matrix.exe }}
+
+  commit:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: bin
+      - run: |
+          mv bin/windows-x64/* bin/ && rmdir bin/windows-x64
+          chmod +x bin/norepeat bin/blendpeek bin/*-*/*
+          git config user.name "${{ github.repository_owner }}"
+          git config user.email "${{ github.repository_owner }}@users.noreply.github.com"
+          git add bin
+          git diff --cached --quiet && exit 0
+          git commit -m "Programs for Windows, macOS and Linux, built from this source"
+          git push
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          gh release view "v$version" > /dev/null 2>&1 && exit 0
+          mkdir out
+          # No version in the names, so that releases/latest/download/NAME always works.
+          cp bin/norepeat.exe out/norepeat-windows-x64.exe
+          (cd bin && zip -q ../out/norepeat-windows-x64.zip norepeat.exe blendpeek.exe)
+          for system in macos-arm64 macos-x64 linux-x64 linux-arm64; do
+            tar -czf "out/norepeat-$system.tar.gz" -C "bin/$system" norepeat blendpeek
+          done
+          # The newest entry of the changelog, without its heading.
+          awk '/^## / { n++; next } n == 1' CHANGELOG.md > out.md
+          gh release create "v$version" out/* --title "norepeat $version" --notes-file out.md

@@ -347,7 +347,7 @@ fn scan_adds_up_a_small_log() {
         .unwrap();
     let o = String::from_utf8(out.stdout).unwrap();
     assert!(
-        o.contains("1 chats, 3 turns, 6.2K input tokens, 150 output tokens"),
+        o.contains("1 chat, 3 turns, 6.2K input tokens, 150 output tokens"),
         "{o}"
     );
     assert!(o.contains("49%  what each chat starts with"), "{o}"); // 3 turns of 1000
@@ -355,6 +355,39 @@ fn scan_adds_up_a_small_log() {
     assert!(o.contains("(1 of 2 results)"), "{o}");
     assert!(
         o.contains("skills: 0 of 2 were ever used") && o.contains("      0  big"),
+        "{o}"
+    );
+}
+
+/// Claude Code keeps the logs of helper agents beside the chat's, and older versions kept them in it.
+#[test]
+fn scan_counts_helper_agents_apart_from_chats() {
+    let c = Chat::new("scan-helpers");
+    let turn = |id: &str, agent: &str| {
+        let mut v = json!({ "type": "assistant", "message": { "role": "assistant", "id": id,
+            "usage": { "input_tokens": 1000, "output_tokens": 10 }, "content": [] } });
+        if !agent.is_empty() {
+            v["agentId"] = json!(agent);
+        }
+        v.to_string() + "\n"
+    };
+    let helpers = c.dir.join("a/subagents");
+    fs::create_dir_all(&helpers).unwrap();
+    fs::write(
+        c.dir.join("a.jsonl"),
+        turn("m1", "") + &turn("m2", "x") + &turn("m3", "x"),
+    )
+    .unwrap();
+    fs::write(helpers.join("agent-y.jsonl"), turn("m4", "y")).unwrap();
+    fs::write(helpers.join("agent-z.jsonl"), turn("m5", "z") + &turn("m6", "z")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .args(["scan", "--short"])
+        .arg(&c.dir)
+        .output()
+        .unwrap();
+    let o = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        o.starts_with("1 Claude Code chat and 3 helper agents, 6 turns, 6.0K tokens read, 60 written\n"),
         "{o}"
     );
 }
@@ -432,6 +465,38 @@ fn scan_adds_up_the_money() {
     ] {
         assert!(o.contains(line), "{line}\n{o}");
     }
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .args(["scan", "--short"])
+        .arg(&c.dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "1 Claude Code chat, 5 turns, 451K tokens read, 120K written\n\
+         $2.74 at the API's list prices:\n\
+         \x20  85%  putting text into the cache\n\
+         \x20  15%  what Claude wrote\n\
+         \x20   1%  reading the chat again on every turn\n\
+         48.4% went to sending whole chats again because their cache was gone\n\
+         0% of what was read came from turns with more than 200K tokens in the chat\n\
+         counted with norepeat: github.com/zhoskicoder/norepeat\n"
+    );
+}
+
+#[test]
+fn scan_knows_its_options() {
+    let scan = |option: &str| {
+        Command::new(env!("CARGO_BIN_EXE_norepeat"))
+            .args(["scan", option])
+            .output()
+            .unwrap()
+    };
+    let help = scan("--help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("norepeat scan --short"));
+    let wrong = scan("--shrot");
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("unknown option '--shrot'"));
 }
 
 fn build_log(n: usize) -> String {
@@ -605,4 +670,43 @@ fn scan_counts_large_output_and_long_turns() {
     assert!(!c.dir.join("full").exists()); // the report writes nothing
     let o = scan("off");
     assert!(o.contains("would have left out 0.0% of all input"), "{o}");
+}
+
+/// On macOS and Linux the plugin starts a script, which picks the program for the computer.
+#[cfg(unix)]
+#[test]
+fn the_starter_picks_the_program_or_stays_quiet() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = Chat::new("starter bin").dir;
+    let system = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("macos", _) => "macos-x64",
+        (_, "aarch64") => "linux-arm64",
+        _ => "linux-x64",
+    };
+    fs::create_dir_all(bin.join(system)).unwrap();
+    let starter = bin.join("norepeat");
+    fs::write(&starter, include_str!("../bin/norepeat")).unwrap();
+    fs::set_permissions(&starter, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |arg: &str| Command::new(&starter).arg(arg).output().unwrap();
+
+    // No program came with it: the hook does nothing, and a person hears how to build it.
+    let out = run("hook");
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    let out = run("scan");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("cargo build --release"));
+
+    fs::copy(env!("CARGO_BIN_EXE_norepeat"), bin.join(system).join("norepeat")).unwrap();
+    let out = String::from_utf8(run("--version").stdout).unwrap();
+    assert_eq!(out.trim(), concat!("norepeat ", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn both_starters_are_the_same() {
+    let text = include_str!("../bin/norepeat");
+    assert_eq!(text, include_str!("../bin/blendpeek"));
+    assert!(text.starts_with("#!/bin/sh\n") && !text.contains('\r'));
 }

@@ -1,8 +1,10 @@
 //! What tokens cost at list price, and the calendar needed to see how long a chat was idle.
-//! Prices are those of the Claude API in December 2026, in dollars for a million tokens.
+//! Prices are those of the Claude API and the OpenAI API in December 2026, in dollars for a
+//! million tokens.
 
-/// Reading from the cache costs its own price for each model. Writing to it costs 1.25 times
-/// the input price for five minutes and twice the input price for an hour.
+/// Reading from the cache costs its own price for each model. With Claude, writing to it costs
+/// 1.25 times the input price for five minutes and twice the input price for an hour. Codex pays
+/// the input price for what is new; its credits have the same proportions as these prices.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Price {
     pub input: f64,
@@ -10,7 +12,7 @@ pub struct Price {
     pub output: f64,
 }
 
-const PRICES: [(&str, f64, f64, f64); 12] = [
+const PRICES: [(&str, f64, f64, f64); 28] = [
     ("fable-5-2", 8.0, 0.2, 40.0),
     ("fable-5-1", 10.0, 0.25, 50.0),
     ("fable-5", 10.0, 1.0, 50.0),
@@ -23,6 +25,22 @@ const PRICES: [(&str, f64, f64, f64); 12] = [
     ("haiku-5-5", 0.1, 0.01, 0.5),
     ("haiku-4-5", 1.0, 0.1, 5.0),
     ("haiku-4", 1.0, 0.1, 5.0),
+    ("gpt-6.3-astra", 8.0, 0.4, 40.0),
+    ("gpt-6.2-astra", 8.0, 0.4, 40.0),
+    ("gpt-6-astra", 10.0, 1.0, 50.0),
+    ("gpt-6.2-sol", 2.0, 0.1, 10.0),
+    ("gpt-6.1-sol", 2.0, 0.1, 10.0),
+    ("gpt-6-sol", 2.0, 0.2, 10.0),
+    ("gpt-6.1-terra", 1.0, 0.05, 5.0),
+    ("gpt-6-luna", 0.1, 0.01, 0.5),
+    ("gpt-5.6-sol", 5.0, 0.5, 30.0),
+    ("gpt-5.6-terra", 2.0, 0.2, 12.0),
+    ("gpt-5.6-luna", 0.2, 0.02, 1.2),
+    ("gpt-5.5", 5.0, 0.5, 30.0),
+    ("gpt-5.4-mini", 0.75, 0.075, 4.5),
+    ("gpt-5.4", 2.5, 0.25, 15.0),
+    ("gpt-5.2", 1.75, 0.175, 14.0),
+    ("gpt-5.1", 1.25, 0.125, 10.0),
 ];
 
 /// The price of a model by its id, if it is a known one.
@@ -33,6 +51,16 @@ pub fn of(model: &str) -> Option<Price> {
         read: found.2 / 1e6,
         output: found.3 / 1e6,
     })
+}
+
+/// OpenAI's longer requests cost more: with over 272K tokens of input, twice as much for the
+/// input and half as much again for the answer.
+pub fn long(p: Price) -> Price {
+    Price {
+        input: 2.0 * p.input,
+        read: 2.0 * p.read,
+        output: 1.5 * p.output,
+    }
 }
 
 /// Seconds since 1970 of a time like `2026-12-17T10:00:00.123Z`.
@@ -58,6 +86,9 @@ mod tests {
         assert_eq!(of("claude-opus-5-5").unwrap().read, 0.2 / 1e6);
         assert_eq!(of("claude-opus-5-20260701").unwrap().read, 0.5 / 1e6);
         assert_eq!(of("claude-haiku-4-5-20251001").unwrap().output, 5.0 / 1e6);
+        assert_eq!(of("gpt-6.3-astra").unwrap().read, 0.4 / 1e6);
+        assert_eq!(of("gpt-6-astra").unwrap().output, 50.0 / 1e6);
+        assert_eq!(of("gpt-5.4-mini").unwrap().input, 0.75 / 1e6);
         assert_eq!(of("<synthetic>"), None);
     }
 }

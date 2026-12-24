@@ -27,7 +27,7 @@ const TURNS: u64 = 3;
 /// An answer is used again for this long. A different start means the cached one of the last
 /// chat can't be used, so it should not change with every chat.
 const FRESH: u64 = 24 * 3600;
-/// Reading stops after this long. The rest is read next time.
+/// When a chat starts, reading stops after this long. The rest is read next time.
 const PATIENCE: Duration = Duration::from_secs(4);
 
 /// What one chat used, and how far its logs were read.
@@ -260,8 +260,9 @@ fn logs(dir: &Path, deep: usize, files: &mut Vec<PathBuf>) {
 }
 
 /// Reads what is new in the logs and decides again, or returns the last answer while it is
-/// fresh. `None` if there are no logs. Without a folder for data, nothing is kept.
-pub fn look(projects: &Path, data: Option<&Path>, now: SystemTime) -> Option<Plan> {
+/// fresh. `None` if there are no logs. Without a folder for data, nothing is kept. Reading stops
+/// after `patience`.
+pub fn look(projects: &Path, data: Option<&Path>, now: SystemTime, patience: Duration) -> Option<Plan> {
     let now = seconds(now);
     let store = data.map(|d| d.join("start.json"));
     let old: Value = store
@@ -280,7 +281,7 @@ pub fn look(projects: &Path, data: Option<&Path>, now: SystemTime) -> Option<Pla
         return Some(plan(&known.values().collect::<Vec<_>>()));
     }
 
-    let until = Instant::now() + PATIENCE;
+    let until = Instant::now() + patience;
     let mut chats: Vec<(String, Chat)> = Vec::new();
     let mut done = true;
     for (time, id, files) in newest(projects, now) {
@@ -492,7 +493,7 @@ pub fn run(show: bool) -> Option<String> {
     if !show && (stop || off("NOREPEAT_START")) {
         return Some(json!({ "off": true }).to_string());
     }
-    let plan = look(&claude.join("projects"), Some(&data), SystemTime::now());
+    let plan = look(&claude.join("projects"), Some(&data), SystemTime::now(), PATIENCE);
     let plan = plan.unwrap_or_default().keeping(&keep());
     Some(if show {
         plan.text()
@@ -624,14 +625,17 @@ mod tests {
         )
         .unwrap();
         let now = SystemTime::now();
-        let p = look(&projects, Some(&data), now).unwrap();
+        let p = look(&projects, Some(&data), now, PATIENCE).unwrap();
         assert_eq!((p.chats, p.front), (1, set(&["Glob", "Grep", "Read", "Skill"])));
         // While the answer is fresh, the logs are not read again.
         let mut f = File::options().append(true).open(&log).unwrap();
         std::io::Write::write_all(&mut f, (turn("Edit") + "{\"cut").as_bytes()).unwrap();
-        assert!(!look(&projects, Some(&data), now).unwrap().front.contains("Edit"));
+        assert!(!look(&projects, Some(&data), now, PATIENCE)
+            .unwrap()
+            .front
+            .contains("Edit"));
         let later = now + Duration::from_secs(FRESH + 5);
-        let p = look(&projects, Some(&data), later).unwrap();
+        let p = look(&projects, Some(&data), later, PATIENCE).unwrap();
         assert!(p.front.contains("Edit") && p.front.contains("Grep"));
         let saved: Value = serde_json::from_slice(&fs::read(data.join("start.json")).unwrap()).unwrap();
         let a = &saved["chats"]["a"];
@@ -642,7 +646,12 @@ mod tests {
             a["read"]["a.jsonl"].as_u64().unwrap(),
             fs::metadata(&log).unwrap().len() - 5
         );
-        assert_eq!(look(&dir.join("none"), None, now), None);
+        assert_eq!(look(&dir.join("none"), None, now, PATIENCE), None);
+        // Out of time there is nothing to go by yet, and the next look goes on.
+        let other = dir.join("other");
+        let early = look(&projects, Some(&other), now, Duration::ZERO).unwrap();
+        assert_eq!(early.chats, 0);
+        assert_eq!(look(&projects, Some(&other), now, PATIENCE).unwrap().chats, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

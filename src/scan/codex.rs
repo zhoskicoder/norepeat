@@ -17,6 +17,30 @@ const SHELLS: [&str; 6] = [
 
 const APP: &str = "other instructions from the app";
 
+/// The tokens of one answer, and an id if the log gives one.
+struct Answer<'a> {
+    input: u64,
+    cached: u64,
+    written: u64,
+    output: u64,
+    id: &'a str,
+    model: String,
+}
+
+impl<'a> Answer<'a> {
+    fn of(usage: &Value, id: &'a str, model: &str) -> Answer<'a> {
+        let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+        Answer {
+            input: n("input_tokens"),
+            cached: n("cached_input_tokens"),
+            written: n("cache_write_input_tokens"),
+            output: n("output_tokens"),
+            id,
+            model: model.to_string(),
+        }
+    }
+}
+
 /// A tool call that is waiting for its result.
 struct Call {
     /// `Bash`, `mcp__server__tool`, or the tool's own name.
@@ -248,6 +272,8 @@ impl Report {
             ..Start::default()
         };
         let (mut any, mut helper, mut meta, mut records, mut total) = (false, false, false, false, 0);
+        // The model of the turn, and whether the last answer was in no earlier log.
+        let (mut model, mut last_new) = (String::new(), false);
         let mut raw = Vec::new();
         let mut reader = BufReader::with_capacity(1 << 20, f);
         while reader.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
@@ -266,8 +292,7 @@ impl Report {
                 inside: false,
                 image,
             };
-            // The input and output of an answer, and an id if the log gives one.
-            let mut answer: Option<(u64, u64, &str)> = None;
+            let mut answer: Option<Answer> = None;
             match (line["type"].as_str().unwrap_or(""), s("type")) {
                 // A helper agent's log starts with its own entry, then its parent's.
                 ("session_meta", _) if !meta => {
@@ -276,25 +301,28 @@ impl Report {
                     let own = p["base_instructions"]["text"].as_str().map_or(0, str::len);
                     start.parts.insert("Codex's own instructions", own);
                 }
+                ("turn_context", _) if !s("model").is_empty() => model = s("model").to_string(),
                 ("compacted", _) => {
+                    if last_new && t.input > 0.0 {
+                        self.money.full.push(t.input);
+                    }
                     self.end(&mut t);
                     calls.clear();
                     running = None;
                 }
                 ("token_usage_record", _) => {
                     records = true;
-                    let n = |k: &str| p["usage"][k].as_u64().unwrap_or(0);
-                    answer = Some((n("input_tokens"), n("output_tokens"), s("response_id")));
+                    let own = p["model"].as_str().unwrap_or(&model);
+                    answer = Some(Answer::of(&p["usage"], s("response_id"), own));
                 }
                 // Older logs: the same event comes again when nothing was answered in between.
                 ("event_msg", "token_count") if !records => {
-                    let n = |k: &str| p["info"]["last_token_usage"][k].as_u64().unwrap_or(0);
                     let all = p["info"]["total_token_usage"]["total_tokens"]
                         .as_u64()
                         .unwrap_or(0);
                     if all != total {
                         total = all;
-                        answer = Some((n("input_tokens"), n("output_tokens"), ""));
+                        answer = Some(Answer::of(&p["info"]["last_token_usage"], "", &model));
                     }
                 }
                 ("event_msg", "item_completed") => {
@@ -436,18 +464,34 @@ impl Report {
                 }
                 _ => {}
             }
-            if let Some((input, output, id)) = answer.filter(|a| a.0 > 0) {
-                let new = id.is_empty() || counted.insert(format!("m{id}"));
+            if let Some(a) = answer.filter(|a| a.input > 0) {
+                let new = a.id.is_empty() || counted.insert(format!("m{}", a.id));
                 any |= new;
+                last_new = new;
                 if first && !helper {
-                    start.tokens = input as f64;
+                    start.tokens = a.input as f64;
                 }
-                self.turn(&mut t, input as f64, new);
-                t.output = output;
-                self.output += if new { output } else { 0 };
+                if new {
+                    let used = Used {
+                        fresh: a.input.saturating_sub(a.cached + a.written) as f64,
+                        written: a.written as f64,
+                        writing: 1.25 * a.written as f64,
+                        read: a.cached as f64,
+                    };
+                    self.pay_for(&mut t, used, &a.model, &line["timestamp"], !helper);
+                    if let Some(p) = t.price {
+                        let cost = a.output as f64 * p.output;
+                        self.money.cost.output += cost;
+                        self.money.helpers += if helper { cost } else { 0.0 };
+                    }
+                    self.output += a.output;
+                }
+                self.turn(&mut t, a.input as f64, new);
+                t.output = a.output;
             }
         }
         self.end(&mut t);
+        self.money.paths.push(std::mem::take(&mut t.path));
         self.logs += 1;
         self.chats += usize::from(any && !helper);
         self.helpers += usize::from(any && helper);

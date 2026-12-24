@@ -3,3 +3,6 @@
 *.blend binary
 *.png binary
 *.jpg binary
+bin/norepeat text eol=lf
+bin/blendpeek text eol=lf
+bin/*-*/* binary

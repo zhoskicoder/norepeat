@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import pathlib
 import random
 import re
 import traceback
@@ -6669,13 +6670,30 @@ def build(plan, scene):
     return made
 
 
+def optix_is_compiled():
+    """Whether OptiX has its large program, the one for worn edges, in its cache. Compiling it takes minutes, and where
+    the cache can't be opened, as in Codex's sandbox, it would be compiled again for every picture."""
+    folder = os.environ.get("OPTIX_CACHE_PATH")
+    if not folder and os.name == "nt":
+        folder = os.path.join(os.environ.get("LOCALAPPDATA", ""), "NVIDIA", "OptixCache")
+    path = os.path.join(folder or "/var/tmp/OptixCache_" + os.environ.get("USER", ""), "optix7cache.db")
+    try:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True, timeout=1)) as cache:
+            return cache.execute("SELECT MAX(size) FROM cache_info").fetchone()[0] > 7_000_000
+    except Exception:
+        return False
+
+
 def on_graphics_card(scene):
-    """Lets Cycles use a graphics card, if there is one that can start at once; it is many times as fast."""
+    """Lets Cycles use an NVIDIA card, which is many times as fast. CUDA comes compiled with Blender and starts at once,
+    OptiX is faster in scenes with much in them, if it needn't compile first."""
     if scene.render.engine != "CYCLES":
         return False
     try:
         cycles = bpy.context.preferences.addons["cycles"].preferences
-        for kind in ("OPTIX", "CUDA"):
+        for kind in ("OPTIX", "CUDA") if optix_is_compiled() else ("CUDA",):
             if kind in [k[0] for k in cycles.get_device_types(bpy.context)] and cycles.get_devices_for_type(kind):
                 cycles.compute_device_type = kind
                 cycles.get_devices()

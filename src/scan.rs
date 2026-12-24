@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -79,6 +79,15 @@ impl Cost {
     }
 }
 
+/// The input of one answer, in tokens.
+struct Used {
+    fresh: f64,
+    written: f64,
+    /// What writing to the cache costs, as so many input tokens.
+    writing: f64,
+    read: f64,
+}
+
 /// Dollars, and what they were spent on.
 #[derive(Default)]
 struct Money {
@@ -92,10 +101,25 @@ struct Money {
     unknown: u64,
     /// Sizes at which chats were compacted.
     full: Vec<f64>,
-    /// What chats grew by, and in how many turns.
-    growth: (f64, f64),
-    /// The last price seen, for the estimate of the best size to compact at.
-    price: Option<Price>,
+    /// How each conversation grew, for the estimate of the best size to compact at.
+    paths: Vec<Vec<Step>>,
+}
+
+/// One turn of a conversation: the tokens it sent, by how many it had grown, and its prices.
+struct Step {
+    input: f64,
+    grown: f64,
+    price: Price,
+}
+
+/// What compacting at another size would have changed.
+#[derive(Debug, PartialEq)]
+struct Best {
+    /// The size that would have cost least, the average size at which chats were compacted, and
+    /// the dollars between the two.
+    size: f64,
+    now: f64,
+    spared: f64,
 }
 
 /// One conversation: a chat, or a helper agent's own.
@@ -119,6 +143,8 @@ struct Talk {
     input: f64,
     output: u64,
     id: String,
+    /// All of its turns with a price, also those before compacting.
+    path: Vec<Step>,
     compacted: bool,
     again: bool,
 }
@@ -140,7 +166,7 @@ pub struct Report {
     host: Host,
     pub logs: usize,
     pub chats: usize,
-    /// Conversations of helper agents, which Codex keeps in files of their own.
+    /// Conversations of helper agents.
     helpers: usize,
     pub turns: u64,
     pub input: f64,
@@ -173,6 +199,24 @@ pub struct Report {
     start: Start,
     plan: Plan,
     money: Money,
+}
+
+/// A number of tokens, in short.
+fn big(n: f64) -> String {
+    match n {
+        n if n >= 1e9 => format!("{:.1}B", n / 1e9),
+        n if n >= 1e6 => format!("{:.1}M", n / 1e6),
+        n if n >= 1e4 => format!("{:.0}K", n / 1e3),
+        n if n >= 1e3 => format!("{:.1}K", n / 1e3),
+        n => format!("{n:.0}"),
+    }
+}
+
+fn usd(n: f64) -> String {
+    match n {
+        n if n >= 100.0 => format!("${n:.0}"),
+        n => format!("${n:.2}"),
+    }
 }
 
 fn logs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -353,6 +397,7 @@ impl Report {
             model: std::mem::take(&mut t.model),
             price: t.price,
             time: t.time,
+            path: std::mem::take(&mut t.path),
             ..Talk::default()
         };
     }
@@ -362,12 +407,30 @@ impl Report {
         let m = &line["message"];
         let u = &m["usage"];
         let n = |v: &Value| v.as_u64().unwrap_or(0) as f64;
-        let model = m["model"].as_str().unwrap_or("");
-        let time = line["timestamp"]
-            .as_str()
-            .and_then(price::seconds)
-            .unwrap_or(t.time);
-        let Some(p) = price::of(model) else {
+        let written = n(&u["cache_creation_input_tokens"]);
+        let hour = n(&u["cache_creation"]["ephemeral_1h_input_tokens"]).min(written);
+        let used = Used {
+            fresh: n(&u["input_tokens"]),
+            written,
+            // In input tokens.
+            writing: 1.25 * (written - hour) + 2.0 * hour,
+            read: n(&u["cache_read_input_tokens"]),
+        };
+        self.pay_for(
+            t,
+            used,
+            m["model"].as_str().unwrap_or(""),
+            &line["timestamp"],
+            main,
+        );
+    }
+
+    fn pay_for(&mut self, t: &mut Talk, used: Used, model: &str, time: &Value, main: bool) {
+        let time = time.as_str().and_then(price::seconds).unwrap_or(t.time);
+        let total = used.fresh + used.written + used.read;
+        let long = self.host == Host::Codex && total > 272_000.0;
+        let known = price::of(model).map(|p| if long { price::long(p) } else { p });
+        let Some(p) = known else {
             self.money.unknown += 1;
             // What it writes has no price either.
             t.price = None;
@@ -375,20 +438,19 @@ impl Report {
             t.time = time;
             return;
         };
-        let (fresh, written, read) = (
-            n(&u["input_tokens"]),
-            n(&u["cache_creation_input_tokens"]),
-            n(&u["cache_read_input_tokens"]),
-        );
-        let hour = n(&u["cache_creation"]["ephemeral_1h_input_tokens"]).min(written);
-        let write = p.input * (1.25 * (written - hour) + 2.0 * hour);
+        let Used {
+            fresh,
+            written,
+            writing,
+            read,
+        } = used;
+        let write = p.input * writing;
         let cost = Cost {
             fresh: p.input * fresh,
             write,
             read: p.read * read,
             output: 0.0, // counted as it grows
         };
-        let total = fresh + written + read;
         let a_token = if written > 0.0 { write / written } else { p.input };
         let cold = t.turns > 0 && total > COLD && written + fresh > 0.6 * total;
         if cold {
@@ -398,9 +460,10 @@ impl Report {
                 _ => 2,
             };
             let c = &mut self.money.cold[why];
+            let new = if written > 0.0 { written } else { fresh };
             *c = (
                 c.0 + 1,
-                c.1 + (written - (total - t.input).max(0.0)).max(0.0) * (a_token - p.read),
+                c.1 + (new - (total - t.input).max(0.0)).max(0.0) * (a_token - p.read),
             );
         }
         // The start of a chat is often in the cache already, from the chat before.
@@ -419,7 +482,15 @@ impl Report {
         if !main {
             self.money.helpers += cost.all();
         }
-        self.money.price = Some(p);
+        t.path.push(Step {
+            input: total,
+            grown: if t.turns > 0 {
+                (total - t.input).max(0.0)
+            } else {
+                0.0
+            },
+            price: p,
+        });
         t.model = model.to_string();
         t.price = Some(p);
         t.time = time;
@@ -472,10 +543,6 @@ impl Report {
         if new && t.turns == 0 && t.compacted {
             self.restarts.push(input);
         }
-        if new && t.turns > 0 {
-            self.money.growth.0 += (input - t.input).max(0.0);
-            self.money.growth.1 += 1.0;
-        }
         t.turns += 1;
         t.input = input;
         if new {
@@ -499,7 +566,9 @@ impl Report {
             time: fs::metadata(path).and_then(|m| m.modified()).ok(),
             ..Start::default()
         };
-        let mut any = false;
+        let mut chat = false;
+        // In a file of their own, or in the chat's.
+        let mut helpers: HashSet<String> = HashSet::new();
         // Some logs repeat their own lines, too. Those are left out.
         let mut here: HashSet<String> = HashSet::new();
         let mut raw = Vec::new();
@@ -510,7 +579,7 @@ impl Report {
             let Some(line) = line else { continue };
             let agent = line["agentId"].as_str().unwrap_or("").to_string();
             let main = agent.is_empty();
-            let t = talks.entry(agent).or_default();
+            let t = talks.entry(agent.clone()).or_default();
             if line["type"] == "system" && line["subtype"] == "compact_boundary" {
                 if main && t.input > 0.0 && !t.again {
                     self.money.full.push(t.input);
@@ -544,7 +613,11 @@ impl Report {
                 // One answer is logged in several lines; the output count grows.
                 if id != t.id && input > 0 && here.insert(format!("m{id}")) {
                     t.again = !counted.insert(format!("m{id}"));
-                    any |= !t.again;
+                    if main {
+                        chat |= !t.again;
+                    } else if !t.again {
+                        helpers.insert(agent);
+                    }
                     if main && t.turns == 0 && !t.compacted {
                         start.tokens = input as f64;
                     }
@@ -665,9 +738,13 @@ impl Report {
                 }
             }
         }
-        talks.values_mut().for_each(|t| self.end(t));
+        for t in talks.values_mut() {
+            self.end(t);
+            self.money.paths.push(std::mem::take(&mut t.path));
+        }
         self.logs += 1;
-        self.chats += usize::from(any);
+        self.chats += usize::from(chat);
+        self.helpers += helpers.len();
         if start.tokens > 0.0 && !start.parts.is_empty() && start.time >= self.start.time {
             self.start = start;
         }
@@ -685,11 +762,12 @@ impl Report {
             write: false,
             limits,
         });
-        // What the module would have put away, judged by the same logs.
+        // What the module would have put away, judged by the same logs. Nobody waits for a chat to
+        // start here, so all of them are read, also on a slow computer.
         let default = crate::hook::claude_dir().map(|c| c.join("projects"));
         let data = data_dir(host).filter(|_| default.is_some_and(|d| d == dir));
         let plan = match host {
-            Host::Claude => start::look(dir, data.as_deref(), SystemTime::now()),
+            Host::Claude => start::look(dir, data.as_deref(), SystemTime::now(), Duration::from_secs(3600)),
             Host::Codex => None,
         };
         let mut r = Report {
@@ -728,38 +806,131 @@ impl Report {
         out
     }
 
-    /// The part about money. Codex's logs don't say what a token cost.
+    /// The part about money.
+    /// What the money went to, the largest part first: dollars, in words, and in a few words.
+    fn parts(&self) -> Vec<(f64, &'static str, &'static str)> {
+        let cost = &self.money.cost;
+        let claude = self.host == Host::Claude;
+        let mut parts = vec![
+            (
+                cost.read,
+                "reading the chat again on every turn, from the cache",
+                "reading the chat again on every turn",
+            ),
+            (
+                cost.write,
+                "putting text into the cache: what is new, and all of it when the cache was lost",
+                "putting text into the cache",
+            ),
+        ];
+        parts.push(if claude {
+            (
+                cost.output,
+                "what Claude writes: thinking, tool calls, answers",
+                "what Claude wrote",
+            )
+        } else {
+            (
+                cost.output,
+                "what Codex writes: thinking, tool calls, answers",
+                "what Codex wrote",
+            )
+        });
+        parts.push(if claude {
+            (
+                cost.fresh,
+                "input that was not cached",
+                "input that was not cached",
+            )
+        } else {
+            (
+                cost.fresh,
+                "new input, and all of it when the cache was lost",
+                "new input",
+            )
+        });
+        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        parts.retain(|p| p.0 >= 0.005 * cost.all());
+        parts
+    }
+
+    /// How many chats there were, of which program, and how many helper agents.
+    fn counted(&self, app: &str) -> String {
+        let n = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let chats = n(self.chats, &format!("{app}chat"));
+        match self.helpers {
+            0 => chats,
+            h => format!("{chats} and {}", n(h, "helper agent")),
+        }
+    }
+
+    /// The report in a few lines, to paste somewhere: numbers only, without the names of files,
+    /// commands, connectors or skills.
+    pub fn short(&self) -> String {
+        let m = &self.money;
+        let all = m.cost.all();
+        let pct = |n: f64| 100.0 * n / all;
+        let app = match self.host {
+            Host::Claude => "Claude Code ",
+            Host::Codex => "Codex ",
+        };
+        let mut o = format!(
+            "{}, {} turns, {} tokens read, {} written\n",
+            self.counted(app),
+            self.turns,
+            big(self.input),
+            big(self.output as f64)
+        );
+        if all >= 0.005 {
+            o += &format!("{} at the API's list prices:\n", usd(all));
+            for (n, _, what) in self.parts() {
+                o += &format!("  {:>3.0}%  {what}\n", pct(n));
+            }
+            let cold: f64 = m.cold.iter().map(|c| c.1).sum();
+            if pct(cold) >= 0.5 {
+                o += &format!(
+                    "{:.1}% went to sending whole chats again because their cache was gone\n",
+                    pct(cold)
+                );
+            }
+        }
+        o += &format!(
+            "{:.0}% of what was read came from turns with more than 200K tokens in the chat\n",
+            100.0 * self.long / self.input.max(1.0)
+        );
+        if self.start.tokens > 0.0 {
+            o += &format!("the newest chat started with {} tokens\n", big(self.start.tokens));
+        }
+        if let Some(b) = self.best_size() {
+            o += &format!(
+                "compacting at {} instead of {} tokens would have cost about {:.0}% less\n",
+                big(b.size),
+                big(b.now),
+                pct(b.spared)
+            );
+        }
+        o += "counted with norepeat: github.com/zhoskicoder/norepeat\n";
+        o
+    }
+
     fn bill(&self) -> String {
         let m = &self.money;
         let all = m.cost.all();
         if all < 0.005 {
             return String::new();
         }
-        let usd = |n: f64| match n {
-            n if n >= 100.0 => format!("${n:.0}"),
-            n => format!("${n:.2}"),
-        };
         let pct = |n: f64| 100.0 * n / all;
+        let plan = match self.host {
+            Host::Claude => "a subscription",
+            Host::Codex => "a ChatGPT plan",
+        };
         let mut o = format!(
-            "\nwhat that costs at the API's list prices: {} (on a subscription you don't pay this; it shows what \
+            "\nwhat that costs at the API's list prices: {} (on {plan} you don't pay this; it shows what \
              weighs most)\n",
             usd(all)
         );
-        let mut parts = [
-            (
-                m.cost.read,
-                "reading the chat again on every turn, from the cache",
-            ),
-            (
-                m.cost.write,
-                "putting text into the cache: what is new, and all of it when the cache was lost",
-            ),
-            (m.cost.output, "what Claude writes: thinking, tool calls, answers"),
-            (m.cost.fresh, "input that was not cached"),
-        ];
-        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (n, what) in parts.iter().filter(|p| pct(p.0) >= 0.5) {
-            o += &format!("  {:>4.0}%  {what}\n", pct(*n));
+        for (n, what, _) in self.parts() {
+            o += &format!("  {:>4.0}%  {what}\n", pct(n));
         }
         if pct(m.helpers) >= 0.5 {
             o += &format!("  {:.0}% of it was spent by helper agents\n", pct(m.helpers));
@@ -786,6 +957,32 @@ impl Report {
                 m.unknown
             );
         }
+        if let Some(b) = self.best_size() {
+            let size = |n: f64| format!("{:.0}K", n / 1000.0);
+            o += &format!(
+                "\nchats were compacted at {} tokens on average. At {} the same work would have cost about {:.0}% \
+                 less, because every turn sends the chat again\n",
+                size(b.now),
+                size(b.size),
+                pct(b.spared)
+            );
+            o += &match self.host {
+                Host::Claude => format!(
+                    "  (`claude --autocompact {:.0}` makes Claude Code compact at that size)\n",
+                    b.size
+                ),
+                Host::Codex => format!(
+                    "  (`model_auto_compact_token_limit = {:.0}` at the top of ~/.codex/config.toml makes Codex \
+                     compact at that size)\n",
+                    b.size
+                ),
+            };
+            o += "  (an estimate, from growing your chats again as they grew. A summary leaves things out, so some \
+                  may have to be read again)\n";
+        }
+        if self.host == Host::Codex {
+            return o;
+        }
         let spared: f64 = m.spared.iter().sum();
         o += &format!(
             "\nwhat norepeat does by itself would have saved about {:.1}% of that ({})\n",
@@ -808,31 +1005,54 @@ impl Report {
         o
     }
 
-    /// The size at which compacting costs least. A larger chat makes each turn dearer, and each
-    /// compaction writes the summary and then the new start of the chat into the cache.
-    fn best_size(&self) -> Option<(f64, f64)> {
+    /// The size at which compacting would have cost clearly less, found by letting every conversation
+    /// grow again as it grew and compacting it at other sizes. A larger chat makes each turn dearer,
+    /// and each compaction writes a summary and sends the new start of the chat.
+    fn best_size(&self) -> Option<Best> {
         let m = &self.money;
-        let (p, n) = (m.price?, m.full.len());
         let mut back = self.restarts.clone();
-        if n < 5 || back.len() < 5 || m.growth.1 < 100.0 {
+        if m.full.len() < 5 || back.len() < 5 {
             return None;
         }
         back.sort_by(f64::total_cmp);
         let back = back[back.len() / 2];
-        let grows = m.growth.0 / m.growth.1;
-        let once = 2.0 * p.input * back + 6000.0 * p.output;
-        let best = back + (2.0 * once * grows / p.read).sqrt();
-        Some((best, m.full.iter().sum::<f64>() / n as f64))
+        let now = m.full.iter().sum::<f64>() / m.full.len() as f64;
+        let once = |p: &Price, size: f64| match self.host {
+            // The new start goes into the cache for an hour.
+            Host::Claude => 2.0 * p.input * back + 6000.0 * p.output,
+            Host::Codex => p.read * size + p.input * back + 3000.0 * p.output,
+        };
+        let cost = |limit: f64| {
+            let mut sum = 0.0;
+            for path in &m.paths {
+                let mut size = 0.0;
+                for s in path {
+                    size = if size > 0.0 { size + s.grown } else { s.input };
+                    if size > limit.max(back + s.grown) {
+                        sum += once(&s.price, size);
+                        size = back + s.grown;
+                    }
+                    sum += s.price.read * size;
+                }
+            }
+            sum
+        };
+        let step = 10_000.0;
+        let first = (1.5 * back / step).ceil();
+        let sizes: Vec<(f64, f64)> = (0..)
+            .map(|i| (first + f64::from(i)) * step)
+            .take_while(|size| *size < now)
+            .map(|size| (size, cost(size)))
+            .collect();
+        let least = sizes.iter().map(|s| s.1).min_by(f64::total_cmp)?;
+        // Each compaction loses something, so of those that cost nearly the same the largest size.
+        let near = least + 0.03 * m.cost.all();
+        let (size, cheap) = sizes.into_iter().rfind(|s| s.1 <= near)?;
+        let spared = cost(now) - cheap;
+        (spared > 0.05 * m.cost.all()).then_some(Best { size, now, spared })
     }
 
     pub fn text(&self, top: usize) -> String {
-        let big = |n: f64| match n {
-            n if n >= 1e9 => format!("{:.1}B", n / 1e9),
-            n if n >= 1e6 => format!("{:.1}M", n / 1e6),
-            n if n >= 1e4 => format!("{:.0}K", n / 1e3),
-            n if n >= 1e3 => format!("{:.1}K", n / 1e3),
-            n => format!("{n:.0}"),
-        };
         let total: f64 = self.groups.values().sum::<f64>().max(1.0);
         let pct = |n: f64| 100.0 * n / total;
         let per_token = if self.ratio.1 > 0.0 {
@@ -840,16 +1060,11 @@ impl Report {
         } else {
             CHARS_PER_TOKEN
         };
-        let helpers = match self.helpers {
-            0 => String::new(),
-            1 => " and 1 helper agent".to_string(),
-            n => format!(" and {n} helper agents"),
-        };
         let mut o = format!(
-            "{} chats{helpers}, {} turns, {} input tokens, {} output tokens\n\
+            "{}, {} turns, {} input tokens, {} output tokens\n\
              Every turn sends the whole chat again: {} tokens per turn on average.\n\n\
              where the input went\n",
-            self.chats,
+            self.counted(""),
             self.turns,
             big(self.input),
             big(self.output as f64),
@@ -878,16 +1093,6 @@ impl Report {
                     "  after compacting, chats came back at about {} tokens\n",
                     big(*restart)
                 );
-            }
-            if let Some((best, now)) = self.best_size() {
-                o += &format!(
-                    "  chats were compacted at {} tokens on average; with how yours grow, about {} costs least\n",
-                    big(now),
-                    big(best)
-                );
-            }
-            if self.host == Host::Claude {
-                o += "  (`claude --autocompact <tokens>` makes Claude Code compact at a size you choose)\n";
             }
         }
         o += &self.bill();

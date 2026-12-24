@@ -5,6 +5,7 @@
 //! placements, random ranges and scattering are already worked out. The plan is
 //! plain data: `build_runtime.py` turns it into datablocks inside Blender.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -5442,7 +5443,8 @@ fn scene_word(m: &mut Map<String, Value>, w: &str, c: &mut Cursor<'_>) -> Res<()
     Ok(())
 }
 
-/// Scene text from file bytes: UTF-8, or UTF-16 as Windows PowerShell's `>` writes it.
+/// Scene text from file bytes: UTF-8, UTF-16 as Windows PowerShell's `>` writes it, or a Windows code page as its
+/// `Set-Content` does, if it has nothing but `±` and `°` beyond ASCII. Those are the same in all code pages of Europe.
 pub fn decode(b: &[u8]) -> Option<String> {
     let utf16 = |b: &[u8], read: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = b.as_chunks().0.iter().map(|c| read(*c)).collect();
@@ -5451,7 +5453,10 @@ pub fn decode(b: &[u8]) -> Option<String> {
     match b {
         [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        _ => std::str::from_utf8(b).ok().map(str::to_string),
+        _ => std::str::from_utf8(b).ok().map(str::to_string).or_else(|| {
+            let known = |c: &u8| c.is_ascii() || matches!(c, 0xb0 | 0xb1);
+            b.iter().all(known).then(|| b.iter().map(|c| char::from(*c)).collect())
+        }),
     }
 }
 
@@ -5465,8 +5470,33 @@ pub fn parse_edit(src: &str, file: Existing) -> Result<Value, Vec<Problem>> {
     read(src, Some(file))
 }
 
+/// Windows PowerShell writes `±` as `?` when it saves or pipes a text as ASCII. Outside quotes a scene has no
+/// other use for a `?` in front of a number.
+fn signs(src: &str) -> Cow<'_, str> {
+    if !src.contains('?') || src.contains('±') {
+        return src.into();
+    }
+    let mut out = String::with_capacity(src.len() + 16);
+    for line in src.split_inclusive('\n') {
+        let (mut done, mut before) = (0, ' ');
+        scan(line, |i, c, _| {
+            let number = line[i + c.len_utf8()..].starts_with(|n: char| n.is_ascii_digit() || n == '.');
+            if c == '?' && number && (before.is_whitespace() || "([,;|".contains(before)) {
+                out.push_str(&line[done..i]);
+                out.push('±');
+                done = i + 1;
+            }
+            before = c;
+            false
+        });
+        out.push_str(&line[done..]);
+    }
+    out.into()
+}
+
 fn read(src: &str, old: Option<Existing>) -> Result<Value, Vec<Problem>> {
     let mut p = Parser { old, ..Parser::default() };
+    let src = &signs(src);
     let lines = logical_lines(src, &mut p.problems);
     let first = lines.first().map_or(0, |l| l.indent);
     let mut i = 0;
@@ -6097,7 +6127,19 @@ mod tests {
         assert_eq!(decode(&le).as_deref(), Some(s));
         assert_eq!(decode(&be).as_deref(), Some(s));
         assert_eq!(plan(&decode(format!("\u{feff}{s}").as_bytes()).unwrap()), plan(s));
-        assert_eq!(decode(b"\xb11"), None);
+        assert_eq!(decode(b"at \xb11").as_deref(), Some("at ±1"));
+        assert_eq!(decode(b"caf\xe9 \xb11"), None);
+    }
+
+    #[test]
+    fn a_question_mark_before_a_number_is_a_lost_sign() {
+        let s = "Leg: cube .1x.1x1 at ±1 ±.5 0 | hole r.01 at ±.02 0\nB: cube 1, at (±1, 0, 0)";
+        assert_eq!(plan(&s.replace('±', "?")), plan(s));
+        for same in ["\"Is it 5 ?1\": cube", "What?1: cube", "A: cube # ?1"] {
+            assert_eq!(signs(same).replace('±', "?"), same);
+            assert!(same.contains('#') || !signs(same).contains('±'), "{same}");
+        }
+        assert!(errors("A: cube at ? 0 0").iter().any(|m| m.contains("needs x y z")));
     }
 
     #[test]

@@ -13,7 +13,14 @@ Below it is written as `blendpeek`. It starts Blender itself, in the background.
 
 `build` and `edit` check the text and print what they made or changed, with its measurements, so there is no need to look before or after. If something is wrong, such as a name, nothing is written and the message lists what there is. `--render view.png --render-size 640x360` after either one shows how it looks, and `--near Mug` only that thing, from near; correct a picture with `edit`. `blendpeek render room.blend view.png 1920x1080` renders a file as it is.
 
-For a picture that should look like a photo, read `blendpeek syntax photo` first: how to light and frame it, with an example.
+For a picture that should look like a photo, read `blendpeek syntax photo` first: how to light and frame it, with an example. Print all of it, 10,000 characters, because the parts belong together.
+
+A build, an edit or a picture can take a minute. Wait for it inside the script and look at the picture there too, because each time you come back the whole chat is sent again:
+
+    // @exec: {"yield_time_ms":600000}
+    let r = await tools.exec_command({cmd, yield_time_ms:30000}), out = r.output;
+    while (r.session_id) { r = await tools.write_stdin({session_id:r.session_id, chars:"", yield_time_ms:60000}); out += r.output }
+    text(out); image(await tools.view_image({path}))
 
 ## TEXT
 

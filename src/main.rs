@@ -13,6 +13,7 @@ norepeat: keeps tokens out of Claude Code and Codex chats that nobody needs ther
                                   have been saved (DIR: a folder of session logs; default:
                                   ~/.claude/projects)
   norepeat scan --codex [DIR]     the same for Codex chats (default: ~/.codex/sessions)
+  norepeat scan --short           only the main numbers, without any names, to paste somewhere
   norepeat start --show           what a chat no longer starts with, and why
   norepeat saved                  what was left out of tool results since it was installed
   norepeat hook                   run by Claude Code, with the event as JSON on standard input
@@ -22,11 +23,11 @@ Environment variables:
   NOREPEAT_OFF=1                  switch everything off
   NOREPEAT_START=off              leave the start of a chat as it is
   NOREPEAT_KEEP=NAME,NAME         tools, connectors or skills that always stay in front
-  NOREPEAT_RULES=off              don't give Claude the short rules on spending fewer tokens
+  NOREPEAT_RULES=off              don't give the short rules on spending fewer tokens
   NOREPEAT_SHRINK=off             leave large command output whole. Or change the limits, for
                                   example lines=200,chars=15000,head=60,tail=60,trouble=40
                                   (`scan` uses the same limits, to try them on past chats)
-  NOREPEAT_QUIET=1                no note when a chat grows by another 200K tokens
+  NOREPEAT_QUIET=1                no note when a chat grows by another 200K tokens (100K in Codex)
 
 For Blender files there is the second program of this plugin: blendpeek --help";
 
@@ -89,17 +90,25 @@ fn run_hook(host: Host) {
 }
 
 fn scan(args: &[String]) -> ExitCode {
-    let (mut dir, mut top, mut host) = (None, 8, Host::Claude);
+    let (mut dir, mut top, mut short, mut host) = (None, 8, false, Host::Claude);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--codex" {
             host = Host::Codex;
+        } else if a == "--short" {
+            short = true;
+        } else if a == "-h" || a == "--help" {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
         } else if a == "--top" {
             let Some(n) = it.next().and_then(|n| n.parse().ok()) else {
                 eprintln!("norepeat: --top needs a number");
                 return ExitCode::from(2);
             };
             top = n;
+        } else if a.starts_with('-') {
+            eprintln!("norepeat: unknown option '{a}' for scan");
+            return ExitCode::from(2);
         } else {
             dir = Some(PathBuf::from(a));
         }
@@ -117,6 +126,6 @@ fn scan(args: &[String]) -> ExitCode {
         eprintln!("norepeat: no session logs in {}", dir.display());
         return ExitCode::from(1);
     }
-    print!("{}", r.text(top));
+    print!("{}", if short { r.short() } else { r.text(top) });
     ExitCode::SUCCESS
 }

@@ -219,10 +219,22 @@ fn compacting_and_clearing_forget_but_resuming_does_not() {
         );
         assert_eq!(c.shell("cat a", &t), None);
     }
-    for source in ["clear", "compact", "startup", "fork"] {
-        assert_eq!(start(source), None);
+    for source in ["clear", "compact", "startup"] {
+        let rules = start(source).unwrap();
+        let told = &rules["hookSpecificOutput"];
+        assert_eq!(rules.as_object().unwrap().len(), 1, "{rules}");
+        assert_eq!(told.as_object().unwrap().len(), 2, "{rules}");
+        assert_eq!(told["hookEventName"], "SessionStart");
+        let text = told["additionalContext"].as_str().unwrap();
+        assert!(
+            text.contains("one script can do many steps") && text.len() < 1700,
+            "{text}"
+        );
         assert_eq!(c.shell("cat a", &t), None);
     }
+    // These have the rules in them already.
+    assert_eq!(start("fork"), None);
+    assert_eq!(c.shell("cat a", &t), None);
     assert_eq!(start("resume"), None);
     assert!(c.shell("cat a", &t).is_some());
 }
@@ -473,6 +485,7 @@ fn scan_adds_up_codex_logs() {
     );
     let chat = vec![
         json!({ "type": "session_meta", "payload": { "id": "a", "source": "vscode", "thread_source": "user", "base_instructions": { "text": "b".repeat(2000) } } }),
+        json!({ "type": "turn_context", "payload": { "model": "gpt-6.3-astra", "effort": "medium" } }),
         says("developer", skills),
         says("developer", &tools),
         item(json!({ "type": "additional_tools", "tools": [
@@ -510,16 +523,25 @@ fn scan_adds_up_codex_logs() {
     let mut helper = vec![
         json!({ "type": "session_meta", "payload": { "id": "h", "source": { "subagent": {} }, "thread_source": "subagent" } }),
     ];
-    helper.extend(chat[..9].to_vec());
+    helper.extend(chat[..10].to_vec());
     helper.push(answer("h1", 500, 10));
-    let o = scan(&Chat::new("scan").dir, &[("a.jsonl", chat), ("b.jsonl", helper)]);
+    let dir = Chat::new("scan").dir;
+    let o = scan(&dir, &[("a.jsonl", chat), ("b.jsonl", helper)]);
 
     assert!(
-        o.contains("1 chats and 1 helper agent, 7 turns, 21K input tokens, 310 output tokens"),
+        o.contains("1 chat and 1 helper agent, 7 turns, 21K input tokens, 310 output tokens"),
         "{o}"
     );
     assert!(o.contains("results of shell commands"), "{o}");
     assert!(o.contains("Codex's own words"), "{o}");
+    // Half of 21.3K tokens at $8 and half at $0.40 a million, and 310 at $40.
+    assert!(o.contains("list prices: $0.10 (on a ChatGPT plan"), "{o}");
+    assert!(
+        o.contains("84%  new input") && o.contains("12%  what Codex writes"),
+        "{o}"
+    );
+    assert!(o.contains("2% of it was spent by helper agents"), "{o}");
+    assert!(!o.contains("would have saved"), "{o}");
     // The second script printed what the first did, and so did the second shell command.
     assert!(o.contains("(1 of 5 results)"), "{o}");
     assert!(
@@ -537,6 +559,107 @@ fn scan_adds_up_codex_logs() {
         o.contains("2x output of `type a.txt`") && o.contains("2x output of `type b.txt`"),
         "{o}"
     );
+
+    // In short: the same numbers, and no name of a file, a command, a connector or a skill.
+    let out = Command::new(env!("CARGO_BIN_EXE_norepeat"))
+        .args(["scan", "--codex", "--short"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let o = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        "1 Codex chat and 1 helper agent, 7 turns, 21K tokens read, 310 written\n",
+        "$0.10 at the API's list prices:\n   84%  new input\n   12%  what Codex wrote\n",
+        "the newest chat started with 1.0K tokens\n",
+    ] {
+        assert!(o.contains(line), "{line}\n{o}");
+    }
+    for name in ["a.txt", "mail", "big", "type"] {
+        assert!(!o.contains(name), "{name}\n{o}");
+    }
+}
+
+/// Chats that grow by 2K tokens a turn until they are compacted at `limit`, twice.
+fn growing(limit: u64) -> Vec<Vec<Value>> {
+    (0..6)
+        .map(|chat| {
+            let mut log = vec![
+                json!({ "type": "session_meta", "payload": { "id": chat.to_string(), "source": "cli" } }),
+                json!({ "type": "turn_context", "payload": { "model": "gpt-6.3-astra" } }),
+            ];
+            for part in 0..3 {
+                for n in (28_000..limit).step_by(2000) {
+                    let id = format!("{chat}-{part}-{n}");
+                    let cached = if n == 28_000 { 10_000 } else { n - 2000 };
+                    log.push(
+                        json!({ "type": "token_usage_record", "payload": { "response_id": id, "usage": {
+                        "input_tokens": n, "cached_input_tokens": cached, "output_tokens": 300 } } }),
+                    );
+                }
+                log.push(json!({ "type": "compacted", "payload": { "message": "" } }));
+            }
+            log
+        })
+        .collect()
+}
+
+#[test]
+fn scan_says_when_compacting_earlier_would_have_cost_less() {
+    let report = |name: &str, limit| {
+        let logs = growing(limit);
+        let names: Vec<String> = (0..logs.len()).map(|i| format!("{i}.jsonl")).collect();
+        let logs: Vec<(&str, Vec<Value>)> = names.iter().map(String::as_str).zip(logs).collect();
+        scan(&Chat::new(name).dir, &logs)
+    };
+    let o = report("scan-late", 242_000);
+    let part = o
+        .split("chats were compacted at 240K tokens on average. At ")
+        .nth(1);
+    let part = part.unwrap_or_else(|| panic!("{o}"));
+    let size: u64 = part.split('K').next().unwrap().parse().unwrap();
+    assert!((60..=130).contains(&size), "{o}");
+    let less = part
+        .split("cost about ")
+        .nth(1)
+        .unwrap()
+        .split('%')
+        .next()
+        .unwrap();
+    assert!((20..60).contains(&less.parse::<u32>().unwrap()), "{o}");
+    assert!(
+        o.contains(&format!("model_auto_compact_token_limit = {size}000")),
+        "{o}"
+    );
+    // Nothing to say to someone who does that already.
+    let o = report("scan-early", 92_000);
+    assert!(!o.contains("chats were compacted at"), "{o}");
+}
+
+#[test]
+fn a_long_chat_is_mentioned_to_the_person() {
+    let c = Chat::new("long");
+    fs::create_dir_all(&c.dir).unwrap();
+    let log = c.dir.join("log.jsonl");
+    let ask = |last: Value| {
+        fs::write(&log, format!("{}\n{}\n{{broken", answer("r1", 9000, 5), last)).unwrap();
+        c.event(json!({ "hook_event_name": "UserPromptSubmit", "prompt": "go on", "transcript_path": log }))
+    };
+    assert_eq!(ask(answer("r2", 99_000, 5)), None);
+    let out = ask(answer("r3", 123_456, 5)).unwrap();
+    assert_eq!(out.as_object().unwrap().len(), 1, "{out}"); // the model doesn't hear of it
+    let note = out["systemMessage"].as_str().unwrap();
+    assert!(
+        note.contains("about 123K tokens long") && note.contains("every command"),
+        "{note}"
+    );
+    assert_eq!(ask(answer("r4", 150_000, 5)), None);
+    // Older versions only write a count.
+    let count = json!({ "type": "event_msg", "payload": { "type": "token_count", "info": {
+        "last_token_usage": { "input_tokens": 201_000, "output_tokens": 5 } } } });
+    assert!(ask(count).unwrap()["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("about 201K"));
 }
 
 #[test]
@@ -570,7 +693,7 @@ fn scan_reads_older_codex_logs() {
     ];
     let o = scan(&Chat::new("scan-old").dir, &[("old.jsonl", chat)]);
     assert!(
-        o.contains("1 chats, 3 turns, 6.2K input tokens, 150 output tokens"),
+        o.contains("1 chat, 3 turns, 6.2K input tokens, 150 output tokens"),
         "{o}"
     );
     assert!(
@@ -620,8 +743,11 @@ fn large_output_of_a_direct_shell_call_is_made_smaller() {
 #[test]
 fn both_programs_have_the_same_rules() {
     let body = |t: &'static str| t.split("\n---").nth(1).unwrap().replace('\r', "");
-    let claude = body(include_str!("../skills/lean/SKILL.md"));
-    assert_eq!(claude, body(include_str!("../codex/skills/lean/SKILL.md")));
+    let codex = body(include_str!("../codex/skills/lean/SKILL.md"));
+    // How to need few turns depends on the program: Codex's models run commands from scripts.
+    for line in body(include_str!("../skills/lean/SKILL.md")).lines() {
+        assert!(line.starts_with("- Few turns:") || codex.contains(line), "{line}");
+    }
 }
 
 /// The Claude plugin directory takes only skills from most people, so `directory` is a plugin with nothing else.

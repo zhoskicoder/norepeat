@@ -1,5 +1,5 @@
 {
-  "description": "Replaces shell and tool output that is already in the chat with a pointer to it, and makes large shell output smaller",
+  "description": "Gives Codex short rules on spending fewer tokens and, when Blender comes up, a page on blendpeek. Says when a chat gets long. Where Codex runs commands without a script, repeated output becomes a pointer and large output is made smaller",
   "hooks": {
     "PostToolUse": [
       {
