@@ -268,7 +268,7 @@ What is different from Claude Code:
 
 To run `norepeat saved` yourself, use the copy in the plugin's `bin` folder under `~/.codex/plugins/cache/norepeat`. Remove the plugin with `codex plugin remove norepeat@norepeat`.
 
-This was tested with Codex 0.180 on Windows, in more than 30 live chats run from the terminal, with these hooks. The two install commands were tried with Codex 0.180 from a local copy of this repository. It has not been tried inside the desktop app's own window.
+This was tested with Codex 0.180 on Windows, in more than 30 live chats run from the terminal, with these hooks. The two install commands were tried with Codex 0.180, too. It has not been tried inside the desktop app's own window.
 
 ## How it stays safe
 
