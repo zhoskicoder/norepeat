@@ -27,6 +27,8 @@ jobs:
           - { system: linux-x64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { system: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.runner }}
+    # A machine that hangs counts as missing. Most builds take two minutes, on a Mac up to eight.
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
