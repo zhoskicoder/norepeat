@@ -21,8 +21,9 @@ jobs:
       matrix:
         include:
           - { system: windows-x64, runner: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
-          - { system: macos-arm64, runner: macos-latest, target: aarch64-apple-darwin }
           - { system: macos-x64, runner: macos-26-intel, target: x86_64-apple-darwin }
+          # Built on an Intel Mac too, because GitHub often has no other one free. It can't run there.
+          - { system: macos-arm64, runner: macos-26-intel, target: aarch64-apple-darwin, foreign: true }
           - { system: linux-x64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { system: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.runner }}
@@ -40,21 +41,27 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
       - run: mkdir -p $TO && cp target/${{ matrix.target }}/release/{norepeat,blendpeek}${{ matrix.exe }} $TO/
-      # Through the scripts in bin, the way the plugin starts them.
-      - name: Try them
-        run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          run() { /bin/sh "$@"; }
-          run bin/norepeat --version | grep "^norepeat $version"
-          run bin/blendpeek --version | grep "^blendpeek $version"
-          run bin/blendpeek blendpeek/fixtures/scene.blend | grep "contains: 2 scenes"
-          export NOREPEAT_DATA="$PWD/target/data"
-          echo '{"session_id":"s","hook_event_name":"SessionStart","source":"startup"}' |
-            run bin/norepeat hook | grep "Spend fewer tokens"
+      - if: ${{ !matrix.foreign }}
+        run: sh tests/programs.sh
+      - if: ${{ matrix.foreign }}
+        run: codesign --verify --verbose $TO/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.system }}
           path: ${{ env.TO }}/*${{ matrix.exe }}
+
+  # The release doesn't wait for this, because it can take long until such a Mac is free.
+  try-macos-arm64:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+          path: bin/macos-arm64
+      - run: chmod +x bin/macos-arm64/* && sh tests/programs.sh
 
   commit:
     needs: build
@@ -92,6 +99,9 @@ jobs:
           done
           # The newest entry of the changelog, without its heading.
           awk '/^## / { n++; next } n == 1' CHANGELOG.md > out.md
-          gh release view "v$version" > /dev/null 2>&1 ||
+          if gh release view "v$version" > /dev/null 2>&1; then
+            gh release edit "v$version" --notes-file out.md
+          else
             gh release create "v$version" --title "norepeat $version" --notes-file out.md
+          fi
           gh release upload "v$version" out/* --clobber

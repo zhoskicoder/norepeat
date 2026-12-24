@@ -26,7 +26,7 @@ blendpeek:
 
 Installing:
 
-- The programs for macOS (Apple silicon and Intel) and Linux (x64 and ARM) come with the plugin. GitHub builds all of them from this source, those for Windows too, and runs them once before they are added.
+- The programs for macOS (Apple silicon and Intel) and Linux (x64 and ARM) come with the plugin. GitHub builds all of them from this source, those for Windows too, and tries them.
 - The programs for Windows no longer need Microsoft's Visual C++ runtime.
 - On a system without a program for it, the plugin does nothing, instead of failing at every call.
 - Every version is also a [release](https://github.com/zhoskicoder/norepeat/releases) with single files, so that anyone can see the report on their own chats with one command and without installing anything.
