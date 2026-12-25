@@ -17,6 +17,7 @@
     "category": "Coding",
     "capabilities": ["Read", "Write"],
     "websiteURL": "https://github.com/zhoskicoder/norepeat",
+    "composerIcon": "./.claude-plugin/icon.png",
     "defaultPrompt": ["Use $waste to show where the tokens of my past chats went", "Use $blender to build a small Blender scene of a campsite and render it"]
   }
 }
